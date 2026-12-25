@@ -1,0 +1,47 @@
+{
+	"luci-app-temp": {
+		"description": "Grant read access to luci.temp telemetry, sysfs hwmon/thermal fallback, and temp UCI configuration, plus write access for reset_stats and UCI settings",
+		"read": {
+			"ubus": {
+				"luci.temp": [
+					"status",
+					"history",
+					"export"
+				],
+				"system": [
+					"info"
+				]
+			},
+			"file": {
+				"/sys/class/hwmon/*": [
+					"read"
+				],
+				"/sys/class/thermal/*": [
+					"read"
+				],
+				"/proc/loadavg": [
+					"read"
+				],
+				"/proc/meminfo": [
+					"read"
+				],
+				"/proc/uptime": [
+					"read"
+				]
+			},
+			"uci": [
+				"temp"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.temp": [
+					"reset_stats"
+				]
+			},
+			"uci": [
+				"temp"
+			]
+		}
+	}
+}
