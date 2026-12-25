@@ -23,7 +23,7 @@ define Package/luci-app-temp
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI interface for thermal and hardware telemetry
-  DEPENDS:=+tempd +rpcd +rpcd-mod-ucode +luci-base
+  DEPENDS:=+tempd +rpcd +rpcd-mod-ucode +ucode-mod-socket +luci-base
   PKGARCH:=all
 endef
 
