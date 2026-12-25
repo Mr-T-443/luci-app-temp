@@ -1,0 +1,4 @@
+tempd
+test_tempd_gcc
+test_tempd_clang
+*.o
