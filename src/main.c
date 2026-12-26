@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -65,7 +66,11 @@ static bool apply_opt(struct tempd_cfg *cfg, int opt, const char *arg)
 		cfg->oneshot = true;
 		return true;
 	case 'd':
+	case 'v':
 		cfg->verbose = true;
+		return true;
+	case 'q':
+		cfg->verbose = false;
 		return true;
 	default:
 		return false;
@@ -77,10 +82,10 @@ static int parse_args(struct tempd_cfg *cfg, int argc, char **argv)
 	int opt;
 
 	cfg_defaults(cfg);
-	while ((opt = getopt(argc, argv, "s:S:P:D:odh")) != -1) {
+	while ((opt = getopt(argc, argv, "s:S:P:D:odvqh")) != -1) {
 		if (opt == 'h') {
 			fprintf(stderr, "Usage: %s [-s sock] "
-				"[-S sys] [-P proc] [-D dbg] [-o] [-d]\n", argv[0]);
+				"[-S sys] [-P proc] [-D dbg] [-o] [-v|-d|-q]\n", argv[0]);
 			return 1;
 		}
 		if (!apply_opt(cfg, opt, optarg)) {
@@ -197,14 +202,20 @@ int main(int argc, char **argv)
 	setup_signals();
 	if (state.cfg.oneshot)
 		return run_oneshot(&state.cfg);
+	openlog("tempd", LOG_PID, LOG_DAEMON);
 	if (!ipc_init(&state)) {
+		syslog(LOG_ERR, "failed to bind %s: %s",
+		       state.cfg.sock_path, strerror(errno));
 		fprintf(stderr, "tempd: failed to bind %s: %s\n",
 			state.cfg.sock_path, strerror(errno));
+		closelog();
 		return 1;
 	}
-	if (state.cfg.verbose)
-		fprintf(stderr, "tempd: listening on %s\n", state.cfg.sock_path);
+	syslog(LOG_INFO, "started on %s (verbose=%d, history=disabled)",
+	       state.cfg.sock_path, state.cfg.verbose ? 1 : 0);
 	rc = run_event_loop(&state);
+	syslog(LOG_INFO, "stopping (rc=%d)", rc);
 	ipc_close(&state);
+	closelog();
 	return rc;
 }

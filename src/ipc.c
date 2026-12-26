@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -321,16 +322,30 @@ size_t ipc_dispatch_request(const struct tempd_cfg *cfg, const char *req, size_t
 	struct tempd_snapshot *snapshot;
 	struct jbuf jb;
 
-	if (!is_status_request(req, req_len))
+	if (!is_status_request(req, req_len)) {
+		if (cfg->verbose)
+			syslog(LOG_WARNING, "rejected unsupported IPC request (%zu bytes)",
+			       req_len);
 		return emit_err(out, out_cap, "unsupported request");
+	}
 	snapshot = malloc(sizeof(*snapshot));
-	if (!snapshot)
+	if (!snapshot) {
+		syslog(LOG_ERR, "out of memory allocating snapshot");
 		return emit_err(out, out_cap, "out of memory");
+	}
 	read_snapshot(snapshot, cfg);
 	jbuf_init(&jb, out, out_cap);
 	jbuf_lit(&jb, "{");
 	format_status_fields(&jb, snapshot);
 	jbuf_lit(&jb, "}\n");
+	if (jb.truncated) {
+		syslog(LOG_ERR, "status JSON response overflow (sensors=%u net=%u)",
+		       snapshot->sensor_count, snapshot->net_count);
+	} else if (cfg->verbose) {
+		syslog(LOG_INFO, "status ok sensors=%u net=%u uptime=%llus bytes=%zu",
+		       snapshot->sensor_count, snapshot->net_count,
+		       (unsigned long long)snapshot->sys.uptime_s, jb.len);
+	}
 	free(snapshot);
 	return jb.truncated ? emit_err(out, out_cap, "response overflow") : jb.len;
 }
@@ -413,9 +428,13 @@ void ipc_accept_client(struct tempd_state *s, uint64_t now_ms)
 			s->clients[i].req_len = 0;
 			s->clients[i].sending = false;
 			s->clients[i].deadline_ms = now_ms + TEMPD_CLIENT_TIMEOUT_MS;
+			if (s->cfg.verbose)
+				syslog(LOG_DEBUG, "accepted IPC client slot=%zu", i);
 			return;
 		}
 	}
+	if (s->cfg.verbose)
+		syslog(LOG_WARNING, "IPC client table full; dropping connection");
 	close(fd);
 }
 

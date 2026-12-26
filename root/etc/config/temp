@@ -1,3 +1,4 @@
 config temp 'main'
 	option enabled '1'
 	option socket '/var/run/tempd.sock'
+	option verbose_log '1'
