@@ -3,31 +3,18 @@
  *
  * Exact tempd AF_UNIX JSON IPC protocol (newline-delimited):
  *   {"cmd":"status"}
- *   {"cmd":"history","id":"<sensor_id>","limit":<1..4096>}
- *   {"cmd":"export","fmt":"json"}
- *   {"cmd":"reset_stats"}
  */
 'use strict';
 
 import { readfile, stat, lsdir } from 'fs';
 
-const SOCK_PATH  = '/var/run/tempd.sock';
-const HWMON_DIR  = '/sys/class/hwmon';
-const THERM_DIR  = '/sys/class/thermal';
-const DEF_LIMIT  = 300;
-const MAX_LIMIT  = 4096;
+const SOCK_PATH      = '/var/run/tempd.sock';
+const HWMON_DIR      = '/sys/class/hwmon';
+const THERM_DIR      = '/sys/class/thermal';
 const MAX_RESP_BYTES = 1572864;
 
 const ALLOWED_CMDS = {
-	status: true,
-	history: true,
-	export: true,
-	reset_stats: true
-};
-
-const ALLOWED_FMTS = {
-	json: true,
-	csv: true
+	status: true
 };
 
 function read_trim(path) {
@@ -51,26 +38,6 @@ function parse_json_safe(raw) {
 	} catch (e) {
 		return null;
 	}
-}
-
-function valid_sensor_id(id) {
-	if (type(id) != 'string' || length(id) == 0 || length(id) > 64)
-		return false;
-	return !!match(id, /^[A-Za-z0-9._:-]+$/);
-}
-
-function clamp_limit(val) {
-	if (val == null || val == '')
-		return DEF_LIMIT;
-	const s = `${val}`;
-	if (!match(s, /^-?[0-9]+$/))
-		return DEF_LIMIT;
-	let n = int(s);
-	if (n < 1)
-		return DEF_LIMIT;
-	if (n > MAX_LIMIT)
-		return MAX_LIMIT;
-	return n;
 }
 
 function ipc_call(payload) {
@@ -156,10 +123,6 @@ function build_hwmon_sensor(hwmon, chip, idx) {
 		calibrated: true,
 		raw: false,
 		value: val,
-		min: val,
-		max: val,
-		avg: val,
-		samples: (val != null) ? 1 : 0,
 		limit_min: min_mc,
 		limit_max: max_mc,
 		limit_crit: crit_mc,
@@ -224,10 +187,6 @@ function scan_thermal_zones(out) {
 			calibrated: true,
 			raw: false,
 			value: val,
-			min: val,
-			max: val,
-			avg: val,
-			samples: (val != null) ? 1 : 0,
 			limit_min: null,
 			limit_max: trips.max,
 			limit_crit: trips.crit,
@@ -269,28 +228,6 @@ function read_fallback_uptime() {
 	return int(parts[0]);
 }
 
-function csv_escape(v) {
-	if (v == null)
-		return '';
-	const s = `${v}`;
-	if (match(s, /[",\r\n]/))
-		return '"' + replace(s, /"/g, '""') + '"';
-	return s;
-}
-
-function export_to_csv(parsed) {
-	const cols = ['id', 'label', 'chip', 'group', 'source', 'kind', 'value', 'unit', 'min', 'max', 'avg', 'samples', 'limit_min', 'limit_max', 'limit_crit', 'status'];
-	const lines = [join(',', cols)];
-	const sensors = (type(parsed.sensors) == 'array') ? parsed.sensors : [];
-	for (let s in sensors) {
-		const row = [];
-		for (let k in cols)
-			push(row, csv_escape(s[k]));
-		push(lines, join(',', row));
-	}
-	return join('\n', lines) + '\n';
-}
-
 function read_sysfs_fallback() {
 	const sensors = [];
 	scan_hwmon_temps(sensors);
@@ -300,7 +237,6 @@ function read_sysfs_fallback() {
 		schema: 1,
 		error: 'tempd_unavailable',
 		backend: 'sysfs_fallback',
-		ram_bytes: 0,
 		uptime_s: read_fallback_uptime(),
 		load: parse_loadavg(),
 		cpu_pct: null,
@@ -324,49 +260,6 @@ const methods = {
 			if (parsed && type(parsed) == 'object' && parsed.ok !== false)
 				return parsed;
 			return read_sysfs_fallback();
-		}
-	},
-
-	history: {
-		args: { id: '', limit: DEF_LIMIT },
-		call: function(request) {
-			const id = request.args?.id ?? '';
-			const lim = clamp_limit(request.args?.limit);
-			if (!valid_sensor_id(id))
-				return { error: 'invalid_sensor_id', id: '', points: [] };
-			const parsed = parse_json_safe(ipc_call({ cmd: 'history', id, limit: lim }));
-			if (parsed && type(parsed) == 'object')
-				return parsed;
-			return { error: 'tempd_unavailable', id, points: [] };
-		}
-	},
-
-	export: {
-		args: { fmt: 'json' },
-		call: function(request) {
-			const fmt = lc(trim(`${request.args?.fmt ?? 'json'}`));
-			if (!ALLOWED_FMTS[fmt])
-				return { error: 'invalid_format' };
-			const raw = ipc_call({ cmd: 'export', fmt: 'json' });
-			if (!raw)
-				return { error: 'tempd_unavailable', fmt, data: '' };
-			const parsed = parse_json_safe(raw);
-			if (!parsed || type(parsed) != 'object')
-				return { error: 'invalid_response', fmt, data: '' };
-			if (parsed.ok === false || parsed.error)
-				return { error: parsed.error ?? 'export_failed', fmt };
-			if (fmt == 'csv')
-				return { ok: true, fmt: 'csv', data: export_to_csv(parsed) };
-			return { ok: true, fmt: 'json', data: raw };
-		}
-	},
-
-	reset_stats: {
-		call: function() {
-			const parsed = parse_json_safe(ipc_call({ cmd: 'reset_stats' }));
-			if (parsed && type(parsed) == 'object')
-				return parsed;
-			return { error: 'tempd_unavailable', ok: false };
 		}
 	}
 };

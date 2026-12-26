@@ -4,14 +4,10 @@
 'require dom';
 'require rpc';
 'require poll';
-'require uci';
 
 var callStatus = rpc.declare({ object: 'luci.temp', method: 'status', expect: {} });
-var callHistory = rpc.declare({ object: 'luci.temp', method: 'history', params: ['id', 'limit'], expect: {} });
-var callExport = rpc.declare({ object: 'luci.temp', method: 'export', params: ['fmt'], expect: {} });
-var callResetStats = rpc.declare({ object: 'luci.temp', method: 'reset_stats', expect: {} });
 
-var HIST_LIMIT = 300;
+var MAX_SESSION_POINTS = 120;
 var SVG_W = 460;
 var SVG_H = 140;
 var SVG_PAD_X = 6;
@@ -199,9 +195,52 @@ function getThresholds(s) {
 	};
 }
 
-function getSampleCount(s) {
-	var c = toNonNegNum(prop(s, 'samples', prop(s, 'count', prop(s, 'valid_count', null))));
-	return (c != null) ? String(Math.floor(c)) : '—';
+function getSessionEntry(histMap, id) {
+	if (!histMap || !histMap[id])
+		return { pts: [], min: null, max: null, sum: 0, count: 0 };
+	return histMap[id];
+}
+
+function getSessionAvg(entry) {
+	return (entry && entry.count > 0) ? (entry.sum / entry.count) : null;
+}
+
+function recordSensorSample(histMap, s, ts) {
+	if (!s || !s.id)
+		return;
+	var entry = histMap[s.id];
+	if (!entry) {
+		entry = { pts: [], min: null, max: null, sum: 0, count: 0 };
+		histMap[s.id] = entry;
+	}
+	var val = toFiniteNum(s.value);
+	entry.pts.push([ts, val]);
+	if (entry.pts.length > MAX_SESSION_POINTS)
+		entry.pts.shift();
+	if (val == null)
+		return;
+	entry.min = (entry.min == null || val < entry.min) ? val : entry.min;
+	entry.max = (entry.max == null || val > entry.max) ? val : entry.max;
+	entry.sum += val;
+	entry.count += 1;
+}
+
+function recordSnapshot(histMap, st) {
+	var sensors = (st && Array.isArray(st.sensors)) ? st.sensors : [];
+	var ts = toFiniteNum(prop(st, 'ts', null));
+	if (ts == null)
+		ts = Math.floor(Date.now() / 1000);
+	sensors.forEach(function(s) { recordSensorSample(histMap, s, ts); });
+}
+
+function maxSessionSamples(histMap, sensors) {
+	var mx = 0;
+	sensors.forEach(function(s) {
+		var c = getSessionEntry(histMap, s.id).count;
+		if (c > mx)
+			mx = c;
+	});
+	return mx;
 }
 
 function fmtThresholds(s, spec) {
@@ -395,8 +434,9 @@ function buildChartSvg(s, pts, spec) {
 	return { svg: svg, min: bounds.min, max: bounds.max, count: valid.length };
 }
 
-function renderSensorCard(s) {
+function renderSensorCard(s, histMap) {
 	var spec = getUnitSpec(s);
+	var entry = getSessionEntry(histMap, s.id);
 	var rawTag = isRawSensor(s) ? E('span', { class: 'temp-uncal-tag' }, 'Uncalibrated') : '';
 	return E('div', { class: 'kpi temp-kpi-card' }, [
 		E('div', { class: 'temp-kpi-head' }, [
@@ -408,15 +448,16 @@ function renderSensorCard(s) {
 		]),
 		E('div', { class: 'temp-kpi-val' }, [fmtScaled(s.value, spec, true), rawTag]),
 		E('div', { class: 'temp-kpi-stats' }, [
-			E('span', {}, 'Min ' + fmtScaled(s.min, spec, false)),
-			E('span', {}, 'Avg ' + fmtScaled(s.avg, spec, false)),
-			E('span', {}, 'Max ' + fmtScaled(s.max, spec, false))
+			E('span', {}, 'Min ' + fmtScaled(entry.min, spec, false)),
+			E('span', {}, 'Avg ' + fmtScaled(getSessionAvg(entry), spec, false)),
+			E('span', {}, 'Max ' + fmtScaled(entry.max, spec, false))
 		])
 	]);
 }
 
-function renderSensorRow(s) {
+function renderSensorRow(s, histMap) {
 	var spec = getUnitSpec(s);
+	var entry = getSessionEntry(histMap, s.id);
 	var valKids = [fmtScaled(s.value, spec, true)];
 	if (isRawSensor(s))
 		valKids.push(E('span', { class: 'temp-uncal-tag' }, 'Uncalibrated'));
@@ -426,16 +467,16 @@ function renderSensorRow(s) {
 		E('td', { class: 'td' }, sensorGroupLabel(s)),
 		E('td', { class: 'td temp-mono' }, prop(s, 'source', '—')),
 		E('td', { class: 'td' }, valKids),
-		E('td', { class: 'td' }, fmtScaled(s.min, spec, false)),
-		E('td', { class: 'td' }, fmtScaled(s.max, spec, false)),
-		E('td', { class: 'td' }, fmtScaled(s.avg, spec, false)),
-		E('td', { class: 'td' }, getSampleCount(s)),
+		E('td', { class: 'td' }, fmtScaled(entry.min, spec, false)),
+		E('td', { class: 'td' }, fmtScaled(entry.max, spec, false)),
+		E('td', { class: 'td' }, fmtScaled(getSessionAvg(entry), spec, false)),
+		E('td', { class: 'td' }, String(entry.count)),
 		E('td', { class: 'td' }, fmtThresholds(s, spec)),
 		E('td', { class: 'td' }, statusBadge(s))
 	]);
 }
 
-function renderSensorsSection(sensors) {
+function renderSensorsSection(sensors, histMap) {
 	if (!sensors.length) {
 		return E('div', { class: 'cbi-section' }, [
 			E('h3', {}, 'Discovered Sensors'),
@@ -446,11 +487,15 @@ function renderSensorsSection(sensors) {
 		'Label', 'Chip', 'Group', 'Source', 'Live', 'Min', 'Max', 'Avg', 'Samples', 'Thresholds', 'Status'
 	].map(function(h) { return E('th', { class: 'th' }, h); }));
 	return E('div', { class: 'temp-root' }, [
-		E('div', { class: 'temp-kpi-grid' }, sensors.map(renderSensorCard)),
+		E('div', { class: 'temp-kpi-grid' }, sensors.map(function(s) {
+			return renderSensorCard(s, histMap);
+		})),
 		E('div', { class: 'cbi-section' }, [
 			E('h3', {}, 'All Sensors'),
 			E('div', { class: 'temp-table-wrap' }, [
-				E('table', { class: 'table' }, [hdr].concat(sensors.map(renderSensorRow)))
+				E('table', { class: 'table' }, [hdr].concat(sensors.map(function(s) {
+					return renderSensorRow(s, histMap);
+				})))
 			])
 		])
 	]);
@@ -458,7 +503,8 @@ function renderSensorsSection(sensors) {
 
 function renderChartCard(s, histMap) {
 	var spec = getUnitSpec(s);
-	var pts = normalizeHistPoints(histMap[s.id], spec);
+	var entry = getSessionEntry(histMap, s.id);
+	var pts = normalizeHistPoints(entry.pts, spec);
 	var built = buildChartSvg(s, pts, spec);
 	var body = built ? E('div', { class: 'temp-chart-body' }, [
 		E('div', { class: 'temp-chart-axis' }, [
@@ -467,7 +513,7 @@ function renderChartCard(s, histMap) {
 			E('span', {}, built.min.toFixed(spec.dec))
 		]),
 		E('div', { class: 'temp-chart-canvas' }, [built.svg])
-	]) : E('div', { class: 'temp-chart-empty' }, 'No valid history samples yet.');
+	]) : E('div', { class: 'temp-chart-empty' }, 'No valid session samples yet.');
 	var titleKids = [prop(s, 'label', prop(s, 'id', 'Sensor'))];
 	if (isRawSensor(s))
 		titleKids.push(E('span', { class: 'temp-uncal-tag' }, 'Uncalibrated'));
@@ -478,10 +524,10 @@ function renderChartCard(s, histMap) {
 		]),
 		body,
 		E('div', { class: 'temp-chart-foot' }, [
-			E('span', {}, 'Min: ' + fmtScaled(s.min, spec, false)),
-			E('span', {}, 'Avg: ' + fmtScaled(s.avg, spec, false)),
-			E('span', {}, 'Max: ' + fmtScaled(s.max, spec, false)),
-			E('span', {}, 'Samples: ' + (built ? String(built.count) : '0'))
+			E('span', {}, 'Min: ' + fmtScaled(entry.min, spec, false)),
+			E('span', {}, 'Avg: ' + fmtScaled(getSessionAvg(entry), spec, false)),
+			E('span', {}, 'Max: ' + fmtScaled(entry.max, spec, false)),
+			E('span', {}, 'Samples: ' + String(entry.count))
 		])
 	]);
 }
@@ -490,7 +536,7 @@ function renderChartsSection(sensors, histMap) {
 	if (!sensors.length)
 		return E('div', {});
 	return E('div', { class: 'cbi-section' }, [
-		E('h3', {}, 'Historical Trends'),
+		E('h3', {}, 'Session Trends (in-memory)'),
 		E('div', { class: 'temp-charts-grid' }, sensors.map(function(s) {
 			return renderChartCard(s, histMap);
 		}))
@@ -617,55 +663,15 @@ function renderSystemSection(st) {
 	]);
 }
 
-function csvEscape(v) {
-	var s = (v == null) ? '' : String(v);
-	if (/[",\r\n]/.test(s))
-		return '"' + s.replace(/"/g, '""') + '"';
-	return s;
-}
-
-function buildFallbackCsv(sensors) {
-	var hdr = ['id', 'label', 'chip', 'group', 'source', 'value', 'unit', 'min', 'max', 'avg', 'count', 'status'];
-	var lines = [hdr.join(',')];
-	sensors.forEach(function(s) {
-		lines.push(hdr.map(function(k) { return csvEscape(s[k]); }).join(','));
-	});
-	return lines.join('\n') + '\n';
-}
-
-function triggerDownload(text, mime, filename) {
-	var blob = new Blob([text], { type: mime });
-	var url = URL.createObjectURL(blob);
-	var a = document.createElement('a');
-	a.href = url;
-	a.download = filename;
-	a.click();
-	URL.revokeObjectURL(url);
-}
-
-function fetchSensorHistories(sensors) {
-	var map = {};
-	var jobs = sensors.map(function(s) {
-		return L.resolveDefault(callHistory(s.id, HIST_LIMIT), null).then(function(res) {
-			if (res && !res.error)
-				map[s.id] = res;
-		});
-	});
-	return Promise.all(jobs).then(function() { return map; });
-}
-
 return view.extend({
 	pollFn: null,
 	pollIv: 5,
 	curState: {},
-	histMap: {},
+	histMap: null,
 
 	load: function() {
 		loadStylesheet();
-		return Promise.all([
-			L.resolveDefault(callStatus(), { error: 'tempd_unavailable', sensors: [] }),
-			L.resolveDefault(uci.load('temp'), null)
-		]);
+		return L.resolveDefault(callStatus(), { error: 'tempd_unavailable', sensors: [] });
 	},
 
 	setRefreshInterval: function(sec, refreshFn, toastEl) {
@@ -680,35 +686,6 @@ return view.extend({
 			this.pollFn = null;
 			toastEl.textContent = 'Refresh paused';
 		}
-	},
-
-	handleExport: function(fmt, toastEl) {
-		var self = this;
-		var mime = (fmt === 'csv') ? 'text/csv' : 'application/json';
-		toastEl.textContent = 'Exporting ' + fmt.toUpperCase() + '...';
-		return L.resolveDefault(callExport(fmt), null).then(function(res) {
-			var payload = '';
-			if (res && res.data && !res.error)
-				payload = res.data;
-			else if (fmt === 'csv')
-				payload = buildFallbackCsv(prop(self.curState, 'sensors', []));
-			else
-				payload = JSON.stringify(self.curState, null, 2) + '\n';
-			triggerDownload(payload, mime, 'temp-telemetry-' + Date.now() + '.' + fmt);
-			toastEl.textContent = 'Exported ' + fmt.toUpperCase() + (res && res.data ? '' : ' (snapshot)');
-		});
-	},
-
-	handleReset: function(refreshFn, toastEl) {
-		toastEl.textContent = 'Resetting stats...';
-		return L.resolveDefault(callResetStats(), { error: 'tempd_unavailable' }).then(function(res) {
-			if (res && !res.error && res.ok !== false) {
-				toastEl.textContent = 'Min/Max/Avg counters reset.';
-				return refreshFn();
-			}
-			toastEl.textContent = 'Reset unavailable: ' + prop(res, 'error', 'failed');
-			return null;
-		});
 	},
 
 	buildToolbar: function(refreshFn, toastEl) {
@@ -726,48 +703,31 @@ return view.extend({
 			E('option', { value: '30', selected: this.pollIv === 30 ? 'selected' : null }, '30s'),
 			E('option', { value: '0', selected: this.pollIv === 0 ? 'selected' : null }, 'Pause')
 		]);
-		return E('div', { class: 'temp-toolbar' }, [
-			sel,
-			E('button', {
-				class: 'btn cbi-button-neutral',
-				click: function() { self.handleReset(refreshFn, toastEl); }
-			}, 'Reset Min/Max/Avg'),
-			E('button', {
-				class: 'btn cbi-button-action',
-				click: function() { self.handleExport('json', toastEl); }
-			}, 'Export JSON'),
-			E('button', {
-				class: 'btn cbi-button-action',
-				click: function() { self.handleExport('csv', toastEl); }
-			}, 'Export CSV'),
-			toastEl
-		]);
+		return E('div', { class: 'temp-toolbar' }, [sel, toastEl]);
 	},
 
 	renderContent: function(slots, st, histMap) {
 		var sensors = Array.isArray(st.sensors) ? st.sensors : [];
 		var fallback = st.error === 'tempd_unavailable' || st.backend === 'sysfs_fallback';
-		var ramTxt = fmtBytes(prop(st, 'ram_bytes', 0));
 		var banner = fallback
 			? E('div', { class: 'temp-banner' }, 'tempd daemon unavailable — showing read-only sysfs hwmon/thermal fallback where present.')
 			: E('div', {});
 		dom.content(slots.meta, [
 			E('span', {}, 'Sensors: ' + sensors.length),
-			E('span', {}, 'RAM Buffer: ' + ramTxt + (fallback ? ' (fallback)' : '')),
+			E('span', {}, 'Session samples: ' + String(maxSessionSamples(histMap, sensors)) + ' (in-memory only)'),
 			fallback ? badge('Sysfs Fallback', 'warn') : badge('tempd Active', 'ok')
 		]);
 		dom.content(slots.banner, banner);
-		dom.content(slots.sensors, renderSensorsSection(sensors));
-		dom.content(slots.charts, renderChartsSection(sensors, histMap || {}));
+		dom.content(slots.sensors, renderSensorsSection(sensors, histMap));
+		dom.content(slots.charts, renderChartsSection(sensors, histMap));
 		dom.content(slots.system, renderSystemSection(st));
 	},
 
 	render: function(data) {
 		var self = this;
-		this.curState = (data && data[0]) ? data[0] : { error: 'tempd_unavailable', sensors: [] };
-		var cfgIv = toFiniteNum(uci.get ? uci.get('temp', 'main', 'interval_sec') : null);
-		if (cfgIv != null && [2, 5, 10, 30].indexOf(cfgIv) >= 0)
-			this.pollIv = cfgIv;
+		this.histMap = {};
+		this.curState = data || { error: 'tempd_unavailable', sensors: [] };
+		recordSnapshot(this.histMap, this.curState);
 
 		var toastEl = E('span', { class: 'temp-toast' }, '');
 		var slots = {
@@ -780,11 +740,8 @@ return view.extend({
 		var refreshFn = function() {
 			return L.resolveDefault(callStatus(), { error: 'tempd_unavailable', sensors: [] }).then(function(st) {
 				self.curState = st || { sensors: [] };
-				var sens = Array.isArray(self.curState.sensors) ? self.curState.sensors : [];
-				return fetchSensorHistories(sens).then(function(hm) {
-					self.histMap = hm;
-					self.renderContent(slots, self.curState, hm);
-				});
+				recordSnapshot(self.histMap, self.curState);
+				self.renderContent(slots, self.curState, self.histMap);
 			});
 		};
 		var hero = E('div', { class: 'temp-hero' }, [slots.meta, this.buildToolbar(refreshFn, toastEl)]);
