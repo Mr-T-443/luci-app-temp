@@ -7,10 +7,12 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_NAME_LIST    64U
@@ -130,7 +132,7 @@ static ssize_t read_fd_all(int fd, char *buf, size_t cap)
 	return (ssize_t)total;
 }
 
-ssize_t read_file_nofollow(const char *path, char *buf, size_t cap)
+static ssize_t read_file_nofollow(const char *path, char *buf, size_t cap)
 {
 	struct stat st;
 	ssize_t n;
@@ -138,10 +140,10 @@ ssize_t read_file_nofollow(const char *path, char *buf, size_t cap)
 
 	if (!path || !buf || cap < 2U)
 		return -1;
-	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
-	if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) {
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
 		close(fd);
 		return -1;
 	}
@@ -190,7 +192,7 @@ static bool read_i32_file(const char *path, int32_t *out)
 	trim_inplace(buf);
 	if (!parse_i64_auto(buf, &v))
 		return false;
-	if (v < (int64_t)INT32_MIN + 1 || v > (int64_t)INT32_MAX)
+	if (v < (int64_t)INT32_MIN || v > (int64_t)INT32_MAX)
 		return false;
 	*out = (int32_t)v;
 	return true;
@@ -281,7 +283,7 @@ static void init_sensor_label(struct sensor_meta *m, const struct hwmon_spec *sp
 	snprintf(m->label, sizeof(m->label), "%s %s", sp->pretty, idx_str);
 }
 
-static void add_hwmon_sensor(struct tempd_state *s, const char *hwmon_name,
+static void add_hwmon_sensor(struct tempd_snapshot *s, const char *hwmon_name,
 			     const char *chip, const char *dir_path,
 			     const char *fname, const struct hwmon_spec *sp,
 			     const char *idx_str)
@@ -309,7 +311,21 @@ static void add_hwmon_sensor(struct tempd_state *s, const char *hwmon_name,
 	s->sensor_count++;
 }
 
-static void scan_one_hwmon(struct tempd_state *s, const char *hwmon_dir,
+static void resolve_device(const char *dir, char *out, size_t cap)
+{
+	char link[TEMPD_PATH_MAX];
+	char *path;
+
+	out[0] = '\0';
+	if (!join_path(link, sizeof(link), dir, "device"))
+		return;
+	path = realpath(link, NULL);
+	if (path && strlen(path) < cap)
+		memcpy(out, path, strlen(path) + 1U);
+	free(path);
+}
+
+static void scan_one_hwmon(struct tempd_snapshot *s, const char *hwmon_dir,
 			   const char *hwmon_name, struct hwmon_dev_map *map,
 			   size_t *map_cnt)
 {
@@ -324,13 +340,10 @@ static void scan_one_hwmon(struct tempd_state *s, const char *hwmon_dir,
 		trim_inplace(chip);
 	if (*map_cnt < MAX_DEV_PATHS) {
 		struct hwmon_dev_map *dm = &map[*map_cnt];
-		char dev_link[TEMPD_PATH_MAX];
 
 		memset(dm, 0, sizeof(*dm));
 		snprintf(dm->chip, sizeof(dm->chip), "%s", chip);
-		if (join_path(dev_link, sizeof(dev_link), hwmon_dir, "device") &&
-		    !realpath(dev_link, dm->dev_real))
-			dm->dev_real[0] = '\0';
+		resolve_device(hwmon_dir, dm->dev_real, sizeof(dm->dev_real));
 		(*map_cnt)++;
 	}
 	collect_dir_names(hwmon_dir, NULL, &files);
@@ -346,14 +359,14 @@ static void scan_one_hwmon(struct tempd_state *s, const char *hwmon_dir,
 	}
 }
 
-static void scan_hwmon_root(struct tempd_state *s, struct hwmon_dev_map *map,
+static void scan_hwmon_root(struct tempd_snapshot *s, struct hwmon_dev_map *map,
 			    size_t *map_cnt)
 {
 	char root[TEMPD_PATH_MAX];
 	struct name_list dirs;
 	size_t i;
 
-	if (snprintf(root, sizeof(root), "%s/class/hwmon", s->cfg.sys_root) >= (int)sizeof(root))
+	if (snprintf(root, sizeof(root), "%s/class/hwmon", s->cfg->sys_root) >= (int)sizeof(root))
 		return;
 	collect_dir_names(root, "hwmon", &dirs);
 	for (i = 0; i < dirs.count; i++) {
@@ -375,16 +388,12 @@ static bool zone_has_hwmon_subdir(const char *zdir)
 static bool zone_is_dup(const char *zdir, const char *ztype,
 			const struct hwmon_dev_map *map, size_t map_cnt)
 {
-	char dev_link[TEMPD_PATH_MAX];
 	char dev_real[TEMPD_PATH_MAX];
 	size_t i;
 
 	if (zone_has_hwmon_subdir(zdir))
 		return true;
-	dev_real[0] = '\0';
-	if (join_path(dev_link, sizeof(dev_link), zdir, "device") &&
-	    !realpath(dev_link, dev_real))
-		dev_real[0] = '\0';
+	resolve_device(zdir, dev_real, sizeof(dev_real));
 	for (i = 0; i < map_cnt; i++) {
 		if (!map[i].has_temp)
 			continue;
@@ -433,14 +442,14 @@ static void load_thermal_trips(struct sensor_meta *m, const char *zdir)
 	}
 }
 
-static void scan_thermal_root(struct tempd_state *s, const struct hwmon_dev_map *map,
+static void scan_thermal_root(struct tempd_snapshot *s, const struct hwmon_dev_map *map,
 			      size_t map_cnt)
 {
 	char root[TEMPD_PATH_MAX];
 	struct name_list zones;
 	size_t i;
 
-	if (snprintf(root, sizeof(root), "%s/class/thermal", s->cfg.sys_root) >= (int)sizeof(root))
+	if (snprintf(root, sizeof(root), "%s/class/thermal", s->cfg->sys_root) >= (int)sizeof(root))
 		return;
 	collect_dir_names(root, "thermal_zone", &zones);
 	for (i = 0; i < zones.count && s->sensor_count < TEMPD_MAX_SENSORS; i++) {
@@ -487,7 +496,7 @@ static bool parse_i32_auto(const char *s, int32_t *out)
 
 	if (!parse_i64_auto(s, &val))
 		return false;
-	if (val < (int64_t)INT32_MIN + 1 || val > (int64_t)INT32_MAX)
+	if (val < (int64_t)INT32_MIN || val > (int64_t)INT32_MAX)
 		return false;
 	*out = (int32_t)val;
 	return true;
@@ -509,8 +518,7 @@ static bool extract_kv_i32(const char *line, const char *key, int32_t *out)
 	return parse_i32_auto(p, out);
 }
 
-static bool find_wifi_therm_in_buf(const char *buf, int32_t *val_out,
-				   char *key_out, size_t key_cap)
+static bool find_wifi_therm_in_buf(const char *buf, int32_t *val_out)
 {
 	const char *p = buf;
 
@@ -523,14 +531,9 @@ static bool find_wifi_therm_in_buf(const char *buf, int32_t *val_out,
 			n++;
 		}
 		line[n] = '\0';
-		if (extract_kv_i32(line, "therm", val_out)) {
-			snprintf(key_out, key_cap, "%s", "therm");
+		if (extract_kv_i32(line, "therm", val_out) ||
+		    extract_kv_i32(line, "ther_cur", val_out))
 			return true;
-		}
-		if (extract_kv_i32(line, "ther_cur", val_out)) {
-			snprintf(key_out, key_cap, "%s", "ther_cur");
-			return true;
-		}
 		p += n;
 		if (*p == '\n')
 			p++;
@@ -538,10 +541,9 @@ static bool find_wifi_therm_in_buf(const char *buf, int32_t *val_out,
 	return false;
 }
 
-static void add_dbg_therm_sensor(struct tempd_state *s, const char *id,
+static void add_dbg_therm_sensor(struct tempd_snapshot *s, const char *id,
 				 const char *chip, const char *label,
-				 const char *path, const char *key,
-				 enum dbg_parse_mode mode)
+				 const char *path, bool ok, int32_t value)
 {
 	struct sensor_meta *m;
 
@@ -553,18 +555,18 @@ static void add_dbg_therm_sensor(struct tempd_state *s, const char *id,
 	snprintf(m->chip, sizeof(m->chip), "%s", chip);
 	snprintf(m->label, sizeof(m->label), "%s", label);
 	snprintf(m->source, sizeof(m->source), "%s", path);
-	snprintf(m->dbg_key, sizeof(m->dbg_key), "%s", key);
+	m->read_ok = ok;
+	m->value = value;
 	m->group = GRP_DEBUGFS;
 	m->kind = KIND_RAW_THERM;
 	m->unit = UNIT_RAW;
-	m->dbg_mode = mode;
 	m->calibrated = false;
 	m->raw = true;
 	m->status = STAT_OK;
 	s->sensor_count++;
 }
 
-static bool try_add_wifi_dir(struct tempd_state *s, const char *dir_path,
+static bool try_add_wifi_dir(struct tempd_snapshot *s, const char *dir_path,
 			     const char *chip, const char *tag)
 {
 	static const char *const FILES[2] = { "stats", "cal" };
@@ -573,31 +575,30 @@ static bool try_add_wifi_dir(struct tempd_state *s, const char *dir_path,
 
 	for (i = 0; i < 2U; i++) {
 		char fpath[TEMPD_PATH_MAX];
-		char key[TEMPD_STR_SHORT];
 		char id[TEMPD_STR_MED];
 		char label[TEMPD_STR_MED];
-		int32_t dummy = 0;
+		int32_t value = 0;
 
 		if (!join_path(fpath, sizeof(fpath), dir_path, FILES[i]))
 			continue;
 		if (read_file_nofollow(fpath, buf, sizeof(buf)) <= 0)
 			continue;
-		if (!find_wifi_therm_in_buf(buf, &dummy, key, sizeof(key)))
+		if (!find_wifi_therm_in_buf(buf, &value))
 			continue;
 		snprintf(id, sizeof(id), "%s:%s_therm", chip, tag);
 		snprintf(label, sizeof(label), "%s %s raw therm", chip, tag);
-		add_dbg_therm_sensor(s, id, chip, label, fpath, key, DBG_PARSE_THERM);
+		add_dbg_therm_sensor(s, id, chip, label, fpath, true, value);
 		return true;
 	}
 	return false;
 }
 
-static void scan_wifi_debugfs(struct tempd_state *s, const char *chip)
+static void scan_wifi_debugfs(struct tempd_snapshot *s, const char *chip)
 {
 	char root[TEMPD_PATH_MAX];
 	struct name_list phys;
 
-	if (snprintf(root, sizeof(root), "%s/ieee80211", s->cfg.dbg_root) < (int)sizeof(root)) {
+	if (snprintf(root, sizeof(root), "%s/ieee80211", s->cfg->dbg_root) < (int)sizeof(root)) {
 		size_t i;
 
 		collect_dir_names(root, "phy", &phys);
@@ -609,11 +610,11 @@ static void scan_wifi_debugfs(struct tempd_state *s, const char *chip)
 				(void)try_add_wifi_dir(s, cdir, chip, phys.items[i]);
 		}
 	}
-	if (join_path(root, sizeof(root), s->cfg.dbg_root, chip))
+	if (join_path(root, sizeof(root), s->cfg->dbg_root, chip))
 		(void)try_add_wifi_dir(s, root, chip, "rf");
 }
 
-static bool has_sensor_id(const struct tempd_state *s, const char *id)
+static bool has_sensor_id(const struct tempd_snapshot *s, const char *id)
 {
 	uint32_t i;
 
@@ -624,12 +625,14 @@ static bool has_sensor_id(const struct tempd_state *s, const char *id)
 	return false;
 }
 
-static void add_pon_therm_key(struct tempd_state *s, const char *p,
+static void add_pon_therm_key(struct tempd_snapshot *s, const char *p,
 			      const char *fpath)
 {
 	char key[TEMPD_STR_SHORT];
 	char id[TEMPD_STR_MED];
 	size_t klen = 0;
+	int32_t value = 0;
+	bool ok;
 
 	while ((isalnum((unsigned char)p[klen]) || p[klen] == '_') &&
 	       klen + 1U < sizeof(key)) {
@@ -638,77 +641,10 @@ static void add_pon_therm_key(struct tempd_state *s, const char *p,
 	}
 	key[klen] = '\0';
 	snprintf(id, sizeof(id), "rtl9603d-pon:%s", key);
+	ok = extract_kv_i32(p, key, &value);
 	if (!has_sensor_id(s, id))
 		add_dbg_therm_sensor(s, id, "rtl9603d-pon", key, fpath,
-				     key, DBG_PARSE_PON_THERM);
-}
-
-static void scan_pon_therm_file(struct tempd_state *s, const char *fpath)
-{
-	char buf[TEMPD_FILE_BUF];
-	const char *p = buf;
-
-	if (read_file_nofollow(fpath, buf, sizeof(buf)) <= 0)
-		return;
-	while (*p) {
-		const char *eol = strchr(p, '\n');
-
-		p = skip_hws(p);
-		if (strncmp(p, "THERMAL_STS_", 12U) == 0)
-			add_pon_therm_key(s, p, fpath);
-		if (!eol)
-			break;
-		p = eol + 1;
-	}
-}
-
-static void scan_pon_debugfs(struct tempd_state *s)
-{
-	static const char *const FILES[3] = { "status", "epon_status", "thermal" };
-	char pdir[TEMPD_PATH_MAX];
-	struct stat st;
-	size_t i;
-
-	memset(&s->pon, 0, sizeof(s->pon));
-	if (!join_path(pdir, sizeof(pdir), s->cfg.dbg_root, "rtl9603d-pon"))
-		return;
-	if (stat(pdir, &st) != 0 || !S_ISDIR(st.st_mode))
-		return;
-	s->pon.present = true;
-	for (i = 0; i < 3U; i++) {
-		char fpath[TEMPD_PATH_MAX];
-
-		if (join_path(fpath, sizeof(fpath), pdir, FILES[i]))
-			scan_pon_therm_file(s, fpath);
-	}
-}
-
-static void scan_debugfs_root(struct tempd_state *s)
-{
-	struct stat st;
-
-	if (stat(s->cfg.dbg_root, &st) != 0 || !S_ISDIR(st.st_mode))
-		return;
-	scan_wifi_debugfs(s, "rtl8192fe");
-	scan_wifi_debugfs(s, "rtl8812fe");
-	scan_pon_debugfs(s);
-}
-
-void discover_all(struct tempd_state *s)
-{
-	struct hwmon_dev_map map[MAX_DEV_PATHS];
-	size_t map_cnt = 0;
-	uint32_t i;
-
-	ring_state_free_all(s);
-	s->sensor_count = 0;
-	memset(s->sensors, 0, sizeof(s->sensors));
-	scan_hwmon_root(s, map, &map_cnt);
-	scan_thermal_root(s, map, map_cnt);
-	scan_debugfs_root(s);
-	(void)ring_state_alloc_ts(s, s->cfg.history_samples);
-	for (i = 0; i < s->sensor_count; i++)
-		(void)ring_init(&s->rings[i], s->cfg.history_samples);
+				     ok, value);
 }
 
 static void read_opt_limit(const char *dir_path, const char *prefix,
@@ -749,31 +685,6 @@ static void poll_hwmon_meta(struct sensor_meta *m)
 			read_alarm_flag(m->dir_path, m->prefix, "_lcrit_alarm");
 	m->alarm_warn = read_alarm_flag(m->dir_path, m->prefix, "_max_alarm") ||
 			read_alarm_flag(m->dir_path, m->prefix, "_min_alarm");
-}
-
-static bool read_dbg_value(const struct sensor_meta *m, int32_t *out)
-{
-	char buf[TEMPD_FILE_BUF];
-	const char *p = buf;
-
-	if (read_file_nofollow(m->source, buf, sizeof(buf)) <= 0)
-		return false;
-	while (*p) {
-		char line[LINE_BUF_CAP];
-		size_t n = 0;
-
-		while (p[n] && p[n] != '\n' && n + 1U < sizeof(line)) {
-			line[n] = p[n];
-			n++;
-		}
-		line[n] = '\0';
-		if (extract_kv_i32(line, m->dbg_key, out))
-			return true;
-		p += n;
-		if (*p == '\n')
-			p++;
-	}
-	return false;
 }
 
 static bool is_crit_sensor(const struct sensor_meta *m)
@@ -820,7 +731,7 @@ static bool is_hwmon_dir(const struct sensor_meta *m, const char *dir_path)
 	return m->group == GRP_HWMON && strcmp(m->dir_path, dir_path) == 0;
 }
 
-static bool chip_is_uninit(const struct tempd_state *s, const char *dir_path)
+static bool chip_is_uninit(const struct tempd_snapshot *s, const char *dir_path)
 {
 	bool has_tv = false;
 	uint32_t i;
@@ -838,7 +749,7 @@ static bool chip_is_uninit(const struct tempd_state *s, const char *dir_path)
 	return has_tv;
 }
 
-static void mark_one_chip_uninit(struct tempd_state *s, const char *dir_path)
+static void mark_one_chip_uninit(struct tempd_snapshot *s, const char *dir_path)
 {
 	uint32_t i;
 
@@ -852,7 +763,7 @@ static void mark_one_chip_uninit(struct tempd_state *s, const char *dir_path)
 	}
 }
 
-static void mark_uninit_chips(struct tempd_state *s)
+static void mark_uninit_chips(struct tempd_snapshot *s)
 {
 	uint32_t i;
 	uint32_t j;
@@ -874,59 +785,85 @@ static void mark_uninit_chips(struct tempd_state *s)
 	}
 }
 
-static void parse_proc_stat(struct tempd_state *s)
+struct cpu_ticks {
+	uint64_t total;
+	uint64_t idle;
+};
+
+static bool read_cpu_ticks(const char *root, struct cpu_ticks *ticks)
 {
 	char path[TEMPD_PATH_MAX];
-	char buf[TEMPD_FILE_BUF];
-	uint64_t vals[8] = { 0 };
-	uint64_t total = 0;
-	uint64_t idle;
+	char buf[LINE_BUF_CAP];
 	const char *p;
-	size_t i;
+	unsigned int i;
 
-	if (!join_path(path, sizeof(path), s->cfg.proc_root, "stat"))
-		return;
-	if (read_file_nofollow(path, buf, sizeof(buf)) <= 0)
-		return;
-	if (strncmp(buf, "cpu ", 4U) != 0)
-		return;
+	if (!join_path(path, sizeof(path), root, "stat") ||
+	    read_file_nofollow(path, buf, sizeof(buf)) <= 0 ||
+	    strncmp(buf, "cpu ", 4U) != 0)
+		return false;
+
+	/* Guest time is already included in user/nice. */
 	p = buf + 4U;
 	for (i = 0; i < 8U; i++) {
-		char *end = NULL;
+		char *end;
+		uint64_t val;
 
-		while (*p == ' ' || *p == '\t')
-			p++;
+		p = skip_hws(p);
 		if (!isdigit((unsigned char)*p))
 			break;
-		vals[i] = (uint64_t)strtoull(p, &end, 10);
-		total += vals[i];
+		errno = 0;
+		val = strtoull(p, &end, 10);
+		if (errno || val > UINT64_MAX - ticks->total)
+			return false;
+		ticks->total += val;
+		if (i == 3U || i == 4U)
+			ticks->idle += val;
 		p = end;
 	}
-	idle = vals[3] + vals[4];
-	if (s->sys.cpu_have_prev)
-		s->sys.cpu_pct = cpu_calc_pct(s->sys.prev_cpu_total,
-					      s->sys.prev_cpu_idle, total, idle);
-	s->sys.prev_cpu_total = total;
-	s->sys.prev_cpu_idle = idle;
-	s->sys.cpu_have_prev = true;
+	return i >= 4U;
 }
 
-static void parse_proc_scalars(struct tempd_state *s)
+static double live_cpu_pct(const char *root)
+{
+	const struct timespec window = { .tv_nsec = 50000000L };
+	struct cpu_ticks start = { 0 }, end = { 0 };
+	uint64_t total, idle;
+
+	/* Only the requesting client needs a measurement window. */
+	if (!read_cpu_ticks(root, &start) || nanosleep(&window, NULL) != 0 ||
+	    !read_cpu_ticks(root, &end) || end.total <= start.total)
+		return -1.0;
+	total = end.total - start.total;
+	idle = end.idle - start.idle;
+	if (idle > total)
+		return -1.0;
+	return 100.0 * (double)(total - idle) / (double)total;
+}
+
+static void read_uptime(struct tempd_snapshot *s)
 {
 	char path[TEMPD_PATH_MAX];
 	char buf[TEMPD_STR_LONG];
 	double up = 0.0;
 
-	if (join_path(path, sizeof(path), s->cfg.proc_root, "uptime") &&
+	if (join_path(path, sizeof(path), s->cfg->proc_root, "uptime") &&
 	    read_file_nofollow(path, buf, sizeof(buf)) > 0) {
-		if (sscanf(buf, "%lf", &up) == 1 && up >= 0.0)
+		if (sscanf(buf, "%lf", &up) == 1 && up >= 0.0 && up < 0x1p64)
 			s->sys.uptime_s = (uint64_t)up;
 	}
-	if (join_path(path, sizeof(path), s->cfg.proc_root, "loadavg") &&
+}
+
+static void read_load(struct tempd_snapshot *s)
+{
+	char path[TEMPD_PATH_MAX];
+	char buf[TEMPD_STR_LONG];
+
+	if (join_path(path, sizeof(path), s->cfg->proc_root, "loadavg") &&
 	    read_file_nofollow(path, buf, sizeof(buf)) > 0) {
 		double l0 = 0.0, l1 = 0.0, l2 = 0.0;
 
-		if (sscanf(buf, "%lf %lf %lf", &l0, &l1, &l2) == 3) {
+		if (sscanf(buf, "%lf %lf %lf", &l0, &l1, &l2) == 3 &&
+		    isfinite(l0) && isfinite(l1) && isfinite(l2)) {
 			s->sys.load[0] = l0;
 			s->sys.load[1] = l1;
 			s->sys.load[2] = l2;
@@ -936,27 +873,27 @@ static void parse_proc_scalars(struct tempd_state *s)
 
 static void parse_meminfo_line(struct sys_metrics *sys, const char *line)
 {
-	uint64_t val = 0;
+	unsigned long long val;
 
-	if (sscanf(line, "MemTotal: %llu", (unsigned long long *)&val) == 1)
+	if (sscanf(line, "MemTotal: %llu", &val) == 1)
 		sys->mem_total_kb = val;
-	else if (sscanf(line, "MemAvailable: %llu", (unsigned long long *)&val) == 1)
+	else if (sscanf(line, "MemAvailable: %llu", &val) == 1)
 		sys->mem_avail_kb = val;
-	else if (sscanf(line, "MemFree: %llu", (unsigned long long *)&val) == 1)
+	else if (sscanf(line, "MemFree: %llu", &val) == 1)
 		sys->mem_free_kb = val;
-	else if (sscanf(line, "Cached: %llu", (unsigned long long *)&val) == 1)
+	else if (sscanf(line, "Cached: %llu", &val) == 1)
 		sys->mem_cached_kb = val;
-	else if (sscanf(line, "Buffers: %llu", (unsigned long long *)&val) == 1)
+	else if (sscanf(line, "Buffers: %llu", &val) == 1)
 		sys->mem_buffers_kb = val;
 }
 
-static void parse_proc_meminfo(struct tempd_state *s)
+static void parse_proc_meminfo(struct tempd_snapshot *s)
 {
 	char path[TEMPD_PATH_MAX];
 	char buf[TEMPD_FILE_BUF];
 	const char *p = buf;
 
-	if (!join_path(path, sizeof(path), s->cfg.proc_root, "meminfo"))
+	if (!join_path(path, sizeof(path), s->cfg->proc_root, "meminfo"))
 		return;
 	if (read_file_nofollow(path, buf, sizeof(buf)) <= 0)
 		return;
@@ -985,14 +922,14 @@ static void read_one_net_stat(const char *dir, const char *name, uint64_t *out)
 		(void)read_u64_file(path, out);
 }
 
-static void poll_net_stats(struct tempd_state *s)
+static void poll_net_stats(struct tempd_snapshot *s)
 {
 	char root[TEMPD_PATH_MAX];
 	struct name_list ifaces;
 	size_t i;
 
 	s->net_count = 0;
-	if (snprintf(root, sizeof(root), "%s/class/net", s->cfg.sys_root) >= (int)sizeof(root))
+	if (snprintf(root, sizeof(root), "%s/class/net", s->cfg->sys_root) >= (int)sizeof(root))
 		return;
 	collect_dir_names(root, NULL, &ifaces);
 	for (i = 0; i < ifaces.count && s->net_count < TEMPD_MAX_NET; i++) {
@@ -1062,12 +999,8 @@ static void poll_tok_u64(const char *buf, const char *key, bool *has, uint64_t *
 	}
 }
 
-static void poll_pon_file(struct pon_extra *pon, const char *fpath)
+static void parse_pon_counters(struct pon_extra *pon, const char *buf)
 {
-	char buf[TEMPD_FILE_BUF];
-
-	if (read_file_nofollow(fpath, buf, sizeof(buf)) <= 0)
-		return;
 	if (!pon->safety.valid)
 		parse_tx_safety_line(buf, &pon->safety);
 	poll_tok_u64(buf, "fec_corr=", &pon->has_fec_corr, &pon->fec_corr);
@@ -1076,51 +1009,79 @@ static void poll_pon_file(struct pon_extra *pon, const char *fpath)
 	poll_tok_u64(buf, "pbo_cnt=", &pon->has_pbo_cnt, &pon->pbo_cnt);
 }
 
-static void poll_pon_debugfs(struct tempd_state *s)
+static void parse_pon_therm(struct tempd_snapshot *s, const char *fpath, const char *p)
 {
-	static const char *const FILES[3] = { "status", "epon_status", "pbo" };
-	char pdir[TEMPD_PATH_MAX];
-	size_t i;
+	while (*p) {
+		const char *eol = strchr(p, '\n');
 
-	if (!s->pon.present)
-		return;
-	memset(&s->pon, 0, sizeof(s->pon));
-	s->pon.present = true;
-	if (!join_path(pdir, sizeof(pdir), s->cfg.dbg_root, "rtl9603d-pon"))
-		return;
-	for (i = 0; i < 3U; i++) {
-		char fpath[TEMPD_PATH_MAX];
-
-		if (join_path(fpath, sizeof(fpath), pdir, FILES[i]))
-			poll_pon_file(&s->pon, fpath);
+		p = skip_hws(p);
+		if (strncmp(p, "THERMAL_STS_", 12U) == 0)
+			add_pon_therm_key(s, p, fpath);
+		if (!eol)
+			break;
+		p = eol + 1;
 	}
 }
 
-void sample_all(struct tempd_state *s, uint32_t mono_s, uint32_t wall_s)
+static void scan_pon_debugfs(struct tempd_snapshot *s)
 {
+	static const char *const FILES[] = { "status", "epon_status", "thermal", "pbo" };
+	char pdir[TEMPD_PATH_MAX];
+	struct stat st;
+	size_t i;
+
+	if (!join_path(pdir, sizeof(pdir), s->cfg->dbg_root, "rtl9603d-pon"))
+		return;
+	if (stat(pdir, &st) != 0 || !S_ISDIR(st.st_mode))
+		return;
+	s->pon.present = true;
+	for (i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
+		char fpath[TEMPD_PATH_MAX];
+		char buf[TEMPD_FILE_BUF];
+
+		if (!join_path(fpath, sizeof(fpath), pdir, FILES[i]) ||
+		    read_file_nofollow(fpath, buf, sizeof(buf)) <= 0)
+			continue;
+		parse_pon_therm(s, fpath, buf);
+		parse_pon_counters(&s->pon, buf);
+	}
+}
+
+static void scan_debugfs_root(struct tempd_snapshot *s)
+{
+	struct stat st;
+
+	if (stat(s->cfg->dbg_root, &st) != 0 || !S_ISDIR(st.st_mode))
+		return;
+	scan_wifi_debugfs(s, "rtl8192fe");
+	scan_wifi_debugfs(s, "rtl8812fe");
+	scan_pon_debugfs(s);
+}
+
+void read_snapshot(struct tempd_snapshot *s, const struct tempd_cfg *cfg)
+{
+	struct hwmon_dev_map map[MAX_DEV_PATHS];
+	size_t map_cnt = 0;
 	uint32_t i;
 
-	ring_push_tick_ts(s, mono_s, wall_s);
+	memset(s, 0, sizeof(*s));
+	s->cfg = cfg;
+	s->sys.cpu_pct = live_cpu_pct(cfg->proc_root);
+	scan_hwmon_root(s, map, &map_cnt);
+	scan_thermal_root(s, map, map_cnt);
+	scan_debugfs_root(s);
 	for (i = 0; i < s->sensor_count; i++) {
 		struct sensor_meta *m = &s->sensors[i];
-		int32_t val = 0;
-		bool ok;
 
 		if (m->group == GRP_HWMON)
 			poll_hwmon_meta(m);
-		if (m->group == GRP_DEBUGFS)
-			ok = read_dbg_value(m, &val);
-		else
-			ok = read_i32_file(m->source, &val);
-		m->read_ok = ok;
-		m->value = ok ? val : TEMPD_SAMPLE_MISS;
+		if (m->group != GRP_DEBUGFS)
+			m->read_ok = read_i32_file(m->source, &m->value);
 		m->status = eval_sensor_status(m);
-		ring_push(&s->rings[i], m->value, mono_s, wall_s);
 	}
 	mark_uninit_chips(s);
-	parse_proc_stat(s);
-	parse_proc_scalars(s);
+	read_uptime(s);
+	read_load(s);
 	parse_proc_meminfo(s);
 	poll_net_stats(s);
-	poll_pon_debugfs(s);
 }

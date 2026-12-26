@@ -1,6 +1,3 @@
 config temp 'main'
 	option enabled '1'
-	option interval_sec '5'
-	option history_samples '720'
 	option socket '/var/run/tempd.sock'
-	option flash_persist '0'

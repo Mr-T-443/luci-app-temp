@@ -1,15 +1,13 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections
 LDFLAGS ?= -Wl,--gc-sections
-SAN_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+SAN_FLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
 
-SRCS := src/main.c src/discover.c src/ring.c src/ipc.c
-LIB_SRCS := src/discover.c src/ring.c src/ipc.c
+SRCS := src/main.c src/discover.c src/ipc.c
+LIB_SRCS := src/discover.c src/ipc.c
 HDRS := src/tempd.h
 
 SOCK ?= /var/run/tempd.sock
-INTERVAL ?= 5
-SAMPLES ?= 720
 
 .PHONY: all run debug release kill test clean audit
 
@@ -24,11 +22,10 @@ debug: $(SRCS) $(HDRS)
 	$(CC) $(SAN_FLAGS) $(SRCS) -o tempd-debug
 
 run: release
-	./tempd -s "$(SOCK)" -i "$(INTERVAL)" -H "$(SAMPLES)"
+	./tempd -s "$(SOCK)"
 
 kill:
 	pkill -TERM -x tempd 2>/dev/null || true
-	rm -f "$(SOCK)"
 
 test_tempd_gcc: tests/test_tempd.c $(LIB_SRCS) $(HDRS)
 	gcc $(SAN_FLAGS) -Isrc tests/test_tempd.c $(LIB_SRCS) -o $@

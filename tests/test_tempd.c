@@ -6,7 +6,14 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/inotify.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,19 +177,18 @@ static void build_mock_tree(void)
 	wr_file("sys/class/net/pon0/carrier", "1\n");
 }
 
-static void init_test_state(struct tempd_state *s, uint32_t samples, const char *dbg_sub)
+static struct tempd_cfg config(void)
 {
-	memset(s, 0, sizeof(*s));
-	s->sock_fd = -1;
-	snprintf(s->cfg.sock_path, sizeof(s->cfg.sock_path), "%s/tempd.sock", g_tmpdir);
-	snprintf(s->cfg.sys_root, sizeof(s->cfg.sys_root), "%s/sys", g_tmpdir);
-	snprintf(s->cfg.proc_root, sizeof(s->cfg.proc_root), "%s/proc", g_tmpdir);
-	snprintf(s->cfg.dbg_root, sizeof(s->cfg.dbg_root), "%s/%s", g_tmpdir, dbg_sub);
-	s->cfg.interval_sec = 5;
-	s->cfg.history_samples = samples;
+	struct tempd_cfg cfg = { 0 };
+
+	snprintf(cfg.sock_path, sizeof(cfg.sock_path), "%s/tempd.sock", g_tmpdir);
+	snprintf(cfg.sys_root, sizeof(cfg.sys_root), "%s/sys", g_tmpdir);
+	snprintf(cfg.proc_root, sizeof(cfg.proc_root), "%s/proc", g_tmpdir);
+	snprintf(cfg.dbg_root, sizeof(cfg.dbg_root), "%s/debug", g_tmpdir);
+	return cfg;
 }
 
-static const struct sensor_meta *find_sensor(const struct tempd_state *s, const char *id)
+static const struct sensor_meta *find_sensor(const struct tempd_snapshot *s, const char *id)
 {
 	uint32_t i;
 
@@ -193,16 +199,13 @@ static const struct sensor_meta *find_sensor(const struct tempd_state *s, const 
 	return NULL;
 }
 
-static void test_discovery_and_sampling(void)
+static void test_discovery(void)
 {
-	struct tempd_state s;
+	struct tempd_snapshot s;
 	const struct sensor_meta *m;
-	char buf[TEMPD_RESP_CAP];
-	size_t n;
+	struct tempd_cfg cfg = config();
 
-	init_test_state(&s, 720, "debug");
-	discover_all(&s);
-	sample_all(&s, 100, 1700000000);
+	read_snapshot(&s, &cfg);
 
 	/* cpu-thermal and alias_soc thermal_zones must be deduplicated */
 	assert(find_sensor(&s, "thermal_zone0:temp") == NULL);
@@ -251,275 +254,298 @@ static void test_discovery_and_sampling(void)
 	assert(s.net[0].rx_bytes == 1024 && s.net[0].carrier == 1);
 	assert(s.sys.uptime_s == 123 && s.sys.mem_total_kb == 115632);
 
-	/* JSON contract checks */
-	n = ipc_dispatch_request(&s, "{\"cmd\":\"status\"}", 16, buf, sizeof(buf));
-	assert(n > 0 && buf[n - 1] == '\n');
-	assert(strstr(buf, "\"schema\":1") != NULL);
-	assert(strstr(buf, "\"limit_crit\":null") != NULL);
-	assert(strstr(buf, "\"status\":\"uninit\"") != NULL);
-	assert(strstr(buf, "\"pon_safety\":{") != NULL);
-	assert(strstr(buf, "\"fec_corr\":12") != NULL);
-	assert(strstr(buf, "\"pbo_cnt\":7") != NULL);
-
-	/* Compact ring size check (~2.9 KB/sensor at 720 samples) */
-	assert(ring_bytes_for_cap(720) == 2932U);
-
-	/* History with gap (INT32_MIN -> null) */
-	wr_file("sys/class/hwmon/hwmon0/temp1_input", "bad\n");
-	sample_all(&s, 105, 1700000005);
-	{
-		static const char hist_req[] =
-			"{\"cmd\":\"history\",\"id\":\"hwmon0:temp1\",\"limit\":10}";
-		n = ipc_dispatch_request(&s, hist_req, sizeof(hist_req) - 1U,
-					 buf, sizeof(buf));
-	}
-	assert(n > 0 && strstr(buf, "[1700000000,60000],[1700000005,null]") != NULL);
-	wr_file("sys/class/hwmon/hwmon0/temp1_input", "60000\n");
-
-	/* Export & reset_stats */
-	{
-		static const char exp_req[] = "{\"cmd\":\"export\",\"fmt\":\"json\"}";
-		static const char rst_req[] = "{\"cmd\":\"reset_stats\"}";
-		n = ipc_dispatch_request(&s, exp_req, sizeof(exp_req) - 1U, buf, sizeof(buf));
-		assert(n > 0 && strstr(buf, "\"history\":{") != NULL);
-		n = ipc_dispatch_request(&s, rst_req, sizeof(rst_req) - 1U, buf, sizeof(buf));
-		assert(n > 0 && strstr(buf, "\"reset\":true") != NULL);
-	}
-	assert(s.rings[0].hdr->valid_count == 0);
-
-	/* Nested/escaped cmd keys must not hijack top-level cmd */
-	{
-		const char *trick = "{\"meta\":{\"cmd\":\"export\"},\"id\":\"\\\"cmd\\\":\\\"bad\\\"\",\"cmd\":\"reset_stats\"}";
-		n = ipc_dispatch_request(&s, trick, strlen(trick), buf, sizeof(buf));
-		assert(n > 0 && strstr(buf, "\"reset\":true") != NULL);
-	}
-
-	ring_state_free_all(&s);
-	init_test_state(&s, 64, "no_such_debugfs");
-	discover_all(&s);
-	sample_all(&s, 1, 1700000100);
-	assert(!s.pon.present);
-	assert(find_sensor(&s, "rtl8192fe:phy0_therm") == NULL);
-	n = ipc_dispatch_request(&s, "{\"cmd\":\"status\"}", 16, buf, sizeof(buf));
-	assert(n > 0 && strstr(buf, "\"pon_safety\":null") != NULL);
-	ring_state_free_all(&s);
+	assert(s.sys.cpu_pct < 0); /* Static counters have no delta. */
+	snprintf(cfg.dbg_root, sizeof(cfg.dbg_root), "%s/absent", g_tmpdir);
+	read_snapshot(&s, &cfg);
+	assert(!s.pon.present && !s.pon.safety.valid && !s.pon.fec_corr);
+	assert(!find_sensor(&s, "rtl8192fe:phy0_therm"));
 }
 
-static void test_wraparound_cpu(void)
+static const char status[] = "{\"cmd\":\"status\"}";
+static const char refusal[] = "{\"ok\":false,\"error\":\"unsupported request\"}\n";
+
+static void check_snapshot(const char *buf)
 {
-	uint64_t pt = UINT64_MAX - 99ULL;
-	uint64_t pi = UINT64_MAX - 49ULL;
-	uint64_t ct = 100ULL; /* delta = 200 */
-	uint64_t ci = 50ULL;  /* delta = 100 -> 50% busy */
-	double pct = cpu_calc_pct(pt, pi, ct, ci);
-
-	assert(pct > 49.9 && pct < 50.1);
-	assert(cpu_calc_pct(100, 50, 100, 50) == 0.0);
-	assert(cpu_calc_pct(100, 10, 110, 99) == 0.0);
-}
-
-static void test_ring_corrupt_and_fuzz(void)
-{
-	struct sensor_ring r;
-	int32_t model[16];
-	int32_t mn, mx, avg;
-	uint32_t valid;
-	uint32_t count = 0;
-	uint32_t head = 0;
-	uint32_t i;
-
-	memset(&r, 0, sizeof(r));
-	assert(ring_init(&r, 16));
-	assert(ring_validate(&r));
-	assert(r.hdr->magic == 0x544D5044U);
-	assert(r.hdr->version == 1U);
-
-	/* Corrupt magic, version, count, head, payload, crc */
-	r.hdr->magic ^= 1U;
-	assert(!ring_validate(&r));
-	r.hdr->magic ^= 1U;
-	r.hdr->version = 2U;
-	assert(!ring_validate(&r));
-	r.hdr->version = 1U;
-	r.hdr->count = 99U;
-	assert(!ring_validate(&r));
-	r.hdr->count = 0U;
-	r.hdr->head = 16U;
-	assert(!ring_validate(&r));
-	r.hdr->head = 0U;
-	r.samples[0] = 12345;
-	assert(!ring_validate(&r));
-	ring_reset(&r);
-	assert(ring_validate(&r));
-
-	/* 100k ring fuzz vs reference model */
-	for (i = 0; i < 16; i++)
-		model[i] = TEMPD_SAMPLE_MISS;
-	for (i = 0; i < 100000U; i++) {
-		uint32_t rnd = xorshift32();
-		int32_t val = (rnd % 7U == 0U) ? TEMPD_SAMPLE_MISS
-					       : (int32_t)(rnd % 200000U) - 50000;
-		int64_t sum = 0;
-		int32_t rmin = INT32_MAX, rmax = INT32_MIN;
-		uint32_t rcnt = 0, j;
-
-		ring_push(&r, val, i, 1700000000U + i);
-		model[head] = val;
-		head = (head + 1U) % 16U;
-		if (count < 16U)
-			count++;
-		for (j = 0; j < count; j++) {
-			uint32_t pos = (head + 16U - count + j) % 16U;
-			if (model[pos] == TEMPD_SAMPLE_MISS)
-				continue;
-			sum += model[pos];
-			rcnt++;
-			if (model[pos] < rmin)
-				rmin = model[pos];
-			if (model[pos] > rmax)
-				rmax = model[pos];
-		}
-		assert(ring_validate(&r));
-		if (rcnt > 0U) {
-			assert(ring_stats(&r, &mn, &mx, &avg, &valid));
-			assert(valid == rcnt && mn == rmin && mx == rmax);
-			assert(avg == (int32_t)(sum / (int64_t)rcnt));
-		} else {
-			assert(!ring_stats(&r, &mn, &mx, &avg, &valid));
-			assert(valid == 0U);
-		}
-	}
-	ring_free(&r);
-}
-
-static void test_ipc_fuzz_100k(void)
-{
-	static const char *const SEEDS[] = {
-		"", "{}", "[]", "garbage", "{\"cmd\":", "{\"cmd\":\"status\"}",
-		"{\"cmd\":\"history\"}", "{\"cmd\":\"history\",\"id\":\"nope\"}",
-		"{\"cmd\":\"history\",\"id\":\"hwmon0:temp1\",\"limit\":-5}",
-		"{\"cmd\":\"history\",\"id\":\"hwmon0:temp1\",\"limit\":99999}",
-		"{\"cmd\":\"export\",\"fmt\":\"csv\"}",
-		"{\"cmd\":\"export\",\"fmt\":\"json\"}",
-		"{\"cmd\":\"unknown\"}", "{\"id\":\"\\\"cmd\\\"\",\"cmd\":\"status\"}"
+	static const char *const removed[] = {
+		"history", "history_samples", "interval_sec", "ram_bytes", "points",
+		"min", "max", "avg", "samples", "crc32", "reset"
 	};
-	struct tempd_state s;
-	char out[TEMPD_RESP_CAP];
-	char req[TEMPD_REQ_CAP + 64];
-	uint32_t i;
 
-	init_test_state(&s, 32, "debug");
-	discover_all(&s);
-	sample_all(&s, 1, 1700000000);
-	for (i = 0; i < 105000U; i++) {
-		size_t rlen;
-		size_t n;
+	assert(strstr(buf, "{\"schema\":1,\"ts\":") == buf);
+	assert(strchr(buf, '\n') == buf + strlen(buf) - 1);
+	for (size_t i = 0; i < sizeof(removed) / sizeof(removed[0]); i++) {
+		char key[64];
 
-		if (i < sizeof(SEEDS) / sizeof(SEEDS[0])) {
-			rlen = strlen(SEEDS[i]);
-			memcpy(req, SEEDS[i], rlen);
-		} else {
-			size_t k;
-
-			rlen = (size_t)(xorshift32() % 180U);
-			for (k = 0; k < rlen; k++)
-				req[k] = (char)(32U + (xorshift32() % 95U));
-			if (rlen >= 2U && (i & 3U) == 0U) {
-				req[0] = '{';
-				req[rlen - 1U] = '}';
-			}
-		}
-		n = ipc_dispatch_request(&s, req, rlen, out, sizeof(out));
-		assert(n > 1U && n < sizeof(out));
-		assert(out[0] == '{' && out[n - 1U] == '\n' && out[n - 2U] == '}');
-		assert(memchr(out, '\n', n - 1U) == NULL);
+		snprintf(key, sizeof(key), "\"%s\":", removed[i]);
+		assert(!strstr(buf, key));
 	}
-	ring_state_free_all(&s);
 }
 
-static void test_live_socket_ipc(void)
+static void test_status(void)
 {
-	struct tempd_state s;
-	struct sockaddr_un sa;
+	struct tempd_cfg cfg = config();
 	char buf[TEMPD_RESP_CAP];
-	int cfd;
-	ssize_t n;
+	const char padded[] = " \t { \"cmd\" : \"status\" }\r";
+	size_t n = ipc_dispatch_request(&cfg, padded, sizeof(padded) - 1, buf, sizeof(buf));
 
-	init_test_state(&s, 32, "debug");
-	discover_all(&s);
-	sample_all(&s, 10, 1700000010);
-	assert(ipc_init(&s));
+	assert(n > 0 && n == strlen(buf));
+	check_snapshot(buf);
+	assert(strstr(buf, "\"uptime_s\":123,\"load\":[0.10,0.20,0.30],\"cpu_pct\":null"));
+	assert(strstr(buf, "\"mem\":{\"total_kb\":115632,\"avail_kb\":55468,\"free_kb\":43480,"
+			   "\"cached_kb\":22196,\"buffers_kb\":512}"));
+	assert(strstr(buf, "\"id\":\"hwmon0:temp1\",\"group\":\"hwmon\",\"chip\":\"cpu_thermal\","
+			   "\"label\":\"SoC Die\",\"kind\":\"temp\",\"unit\":\"mC\",\"calibrated\":true,"
+			   "\"raw\":false,\"value\":60000,\"limit_min\":null,\"limit_max\":null,"
+			   "\"limit_crit\":105000,\"limit_lcrit\":null,\"status\":\"ok\""));
+	assert(strstr(buf, "\"unit\":\"raw\",\"calibrated\":false,\"raw\":true,\"value\":31"));
+	assert(strstr(buf, "\"status\":\"uninit\"") && strstr(buf, "\"value\":null"));
+	assert(strstr(buf, "\"net\":[{\"iface\":\"pon0\",\"rx_bytes\":1024,\"tx_bytes\":2048"));
+	assert(strstr(buf, "\"pon_safety\":{"));
+	assert(strstr(buf, "\"fec_corr\":12,\"fec_uncorr\":3,\"crc8\":4,\"pbo_cnt\":7"));
 
-	cfd = socket(AF_UNIX, SOCK_STREAM, 0);
-	assert(cfd >= 0);
-	memset(&sa, 0, sizeof(sa));
-	sa.sun_family = AF_UNIX;
-	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", s.cfg.sock_path);
-	assert(connect(cfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
-	assert(write(cfd, "{\"cmd\":\"status\"}\n", 17) == 17);
+	n = ipc_dispatch_request(&cfg, status, strlen(status), buf, 64);
+	assert(n == strlen(buf) && !strcmp(buf, "{\"ok\":false,\"error\":\"response overflow\"}\n"));
+	assert(!ipc_dispatch_request(&cfg, "", 0, buf, 1));
+}
 
-	ipc_accept_client(&s, tempd_mono_ms());
-	ipc_client_read(&s, 0, tempd_mono_ms());
+static void expect_refusal(const struct tempd_cfg *cfg, const char *req, size_t len)
+{
+	char out[128];
+	size_t n = ipc_dispatch_request(cfg, req, len, out, sizeof(out));
 
-	n = read(cfd, buf, sizeof(buf) - 1U);
-	assert(n > 0);
-	buf[n] = '\0';
-	assert(buf[0] == '{' && buf[n - 1] == '\n');
-	assert(strstr(buf, "\"hwmon0:temp1\"") != NULL);
-	close(cfd);
-	ipc_close(&s);
-	ring_state_free_all(&s);
+	assert(n == sizeof(refusal) - 1 && !memcmp(out, refusal, sizeof(refusal)));
+}
+
+static void test_invalid_requests(void)
+{
+	static const char *const invalid[] = {
+		"", "{}", "[]", "garbage", "{\"cmd\":", "{\"cmd\":1}", "{\"cmd\":\"status\"",
+		"{\"cmd\":\"history\"}", "{\"cmd\":\"history\",\"id\":\"hwmon0:temp1\",\"limit\":5}",
+		"{\"cmd\":\"export\",\"fmt\":\"json\"}", "{\"cmd\":\"reset_stats\"}",
+		"{\"cmd\":\"status\",}", "{\"cmd\":\"status\"}{}", "{\"cmd\":\"sta\\tus\"}",
+		"{\"meta\":{\"cmd\":\"status\"}}", "{\"cmd\":\"status\",\"cmd\":\"history\"}",
+		"{\"cmd\":\"status\",\"extra\":null}", "{\"id\":\"\\\"cmd\\\":\\\"status\\\"\"}"
+	};
+	struct tempd_cfg cfg = config();
+	char req[TEMPD_REQ_CAP + 64];
+
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+		expect_refusal(&cfg, invalid[i], strlen(invalid[i]));
+	expect_refusal(&cfg, status, sizeof(status)); /* includes NUL */
+	memset(req, ' ', sizeof(req));
+	memcpy(req, status, strlen(status));
+	expect_refusal(&cfg, req, TEMPD_REQ_CAP);
+
+	for (size_t i = 0; i < 105000; i++) {
+		size_t len = xorshift32() % sizeof(req);
+
+		if (i % 2) {
+			len = strlen(status);
+			memcpy(req, status, len);
+			req[xorshift32() % len] ^= (char)(1 + xorshift32() % 255);
+		} else {
+			for (size_t j = 0; j < len; j++)
+				req[j] = (char)xorshift32();
+		}
+		expect_refusal(&cfg, req, len);
+	}
 }
 
 static void test_caps(void)
 {
-	uint32_t i;
+	struct tempd_snapshot s;
+	struct tempd_cfg cfg = config();
 
 	mk_dir("cap_sys/class/hwmon/hwmon0");
-	wr_file("cap_sys/class/hwmon/hwmon0/name", "many\n");
-	for (i = 0; i < 80U; i++) {
+	for (unsigned int i = 0; i < 80; i++) {
 		char rel[TEMPD_PATH_MAX];
+
 		snprintf(rel, sizeof(rel), "cap_sys/class/hwmon/hwmon0/temp%u_input", i);
 		wr_file(rel, "40000\n");
 	}
-	{
-		struct tempd_state s;
-
-		memset(&s, 0, sizeof(s));
-		snprintf(s.cfg.sys_root, sizeof(s.cfg.sys_root), "%s/cap_sys", g_tmpdir);
-		snprintf(s.cfg.proc_root, sizeof(s.cfg.proc_root), "%s/proc", g_tmpdir);
-		snprintf(s.cfg.dbg_root, sizeof(s.cfg.dbg_root), "%s/none", g_tmpdir);
-		s.cfg.interval_sec = 5;
-		s.cfg.history_samples = TEMPD_MAX_SAMPLES;
-		discover_all(&s);
-		assert(s.sensor_count == TEMPD_MAX_SENSORS);
-		ring_state_free_all(&s);
-	}
+	snprintf(cfg.sys_root, sizeof(cfg.sys_root), "%s/cap_sys", g_tmpdir);
+	snprintf(cfg.dbg_root, sizeof(cfg.dbg_root), "%s/absent", g_tmpdir);
+	read_snapshot(&s, &cfg);
+	assert(s.sensor_count == TEMPD_MAX_SENSORS);
 }
 
-static void cleanup_dir(const char *path)
+/* Fail the daemon on any writable open, including short-lived files outside
+ * the fixture tree. The parent alone can write mock kernel data. */
+static void forbid_file_writes(void)
 {
-	char cmd[TEMPD_PATH_MAX * 2];
+#define DENY_CALL(nr) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1), \
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL)
+#define CHECK_OPEN(nr, arg) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 3), \
+	BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[arg])), \
+	BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND, 0, 1), \
+	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL)
+	struct sock_filter filter[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+#ifdef SYS_creat
+		DENY_CALL(SYS_creat),
+#endif
+#ifdef SYS_openat2
+		DENY_CALL(SYS_openat2),
+#endif
+		DENY_CALL(SYS_truncate),
+		DENY_CALL(SYS_ftruncate),
+#ifdef SYS_open
+		CHECK_OPEN(SYS_open, 1),
+#endif
+		CHECK_OPEN(SYS_openat, 2),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+	};
+	struct sock_fprog prog = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
 
-	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
-	(void)system(cmd);
+	assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+	assert(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0);
+#undef CHECK_OPEN
+#undef DENY_CALL
+}
+
+static int connect_server(const char *path)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+	assert(fd >= 0);
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+	for (unsigned int i = 0; i < 200; i++) {
+		if (!connect(fd, (struct sockaddr *)&sa, sizeof(sa)))
+			return fd;
+		assert(errno == ENOENT || errno == ECONNREFUSED);
+		poll(NULL, 0, 10);
+	}
+	assert(0 && "daemon did not start");
+	return -1;
+}
+
+static void send_text(int fd, const char *text)
+{
+	assert(write(fd, text, strlen(text)) == (ssize_t)strlen(text));
+}
+
+static void read_reply(int fd, char *buf)
+{
+	size_t used = 0;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+	for (;;) {
+		assert(poll(&pfd, 1, 4000) == 1);
+		ssize_t n = read(fd, buf + used, TEMPD_RESP_CAP - 1 - used);
+
+		assert(n >= 0);
+		if (!n)
+			break;
+		used += (size_t)n;
+		assert(used < TEMPD_RESP_CAP - 1);
+	}
+	buf[used] = '\0';
+	assert(used && buf[used - 1] == '\n');
+	close(fd);
+}
+
+static void request_status(const char *path, char *buf)
+{
+	int fd = connect_server(path);
+
+	send_text(fd, status);
+	send_text(fd, "\n");
+	read_reply(fd, buf);
+	check_snapshot(buf);
+}
+
+static void test_live_daemon(void)
+{
+	struct tempd_cfg cfg = config();
+	char buf[TEMPD_RESP_CAP];
+	char path[TEMPD_PATH_MAX];
+	struct pollfd watch = { .fd = inotify_init1(IN_CLOEXEC), .events = POLLIN };
+	int result, fd, partial;
+	pid_t pid;
+
+	snprintf(path, sizeof(path), "%s/proc/stat", g_tmpdir);
+	assert(watch.fd >= 0 && inotify_add_watch(watch.fd, path, IN_CLOSE_NOWRITE) >= 0);
+	pid = fork();
+	assert(pid >= 0);
+	if (!pid) {
+		assert(!prctl(PR_SET_PDEATHSIG, SIGKILL));
+		forbid_file_writes();
+		execl("./tempd", "tempd", "-s", cfg.sock_path, "-S", cfg.sys_root,
+		      "-P", cfg.proc_root, "-D", cfg.dbg_root, (char *)NULL);
+		_exit(127);
+	}
+
+	partial = connect_server(cfg.sock_path);
+	send_text(partial, "{\"cmd\":");
+	fd = connect_server(cfg.sock_path);
+	send_text(fd, "{\"cmd\":\"history\",\"id\":\"hwmon0:temp1\",\"limit\":100}\n");
+	read_reply(fd, buf);
+	assert(!strcmp(buf, refusal));
+	assert(poll(&watch, 1, 100) == 0); /* No startup, partial or rejected reads. */
+
+	send_text(partial, "\"status\"}\r\n");
+	assert(poll(&watch, 1, 2000) == 1);
+	wr_file("proc/stat", "cpu  120 10 50 860 40 0 0 0\n");
+	read_reply(partial, buf);
+	check_snapshot(buf);
+	assert(strstr(buf, "\"cpu_pct\":25.0") && strstr(buf, "\"value\":60000"));
+	close(watch.fd);
+
+	wr_file("sys/class/hwmon/hwmon0/temp1_input", "77777\n");
+	wr_file("sys/class/hwmon/hwmon0/temp1_max", "75000\n");
+	wr_file("sys/class/hwmon/hwmon0/temp4_input", "12345\n");
+	wr_file("sys/class/hwmon/hwmon0/temp4_label", "A\"B\\C\nD\n");
+	wr_file("sys/class/net/pon0/statistics/rx_bytes", "9001\n");
+	wr_file("proc/loadavg", "nan inf -inf\n");
+	wr_file("proc/meminfo", "");
+	request_status(cfg.sock_path, buf);
+	assert(!strstr(buf, "\"value\":60000") && !strstr(buf, "\"total_kb\":115632"));
+	assert(strstr(buf, "\"value\":77777,\"limit_min\":null,\"limit_max\":75000"));
+	assert(strstr(buf, "\"limit_crit\":105000,\"limit_lcrit\":null,\"status\":\"warn\""));
+	assert(strstr(buf, "\"id\":\"hwmon0:temp4\"") && strstr(buf, "A\\\"B\\\\C\\nD"));
+	assert(strstr(buf, "\"rx_bytes\":9001") && strstr(buf, "\"cpu_pct\":null"));
+	assert(strstr(buf, "\"load\":[0.00,0.00,0.00]"));
+
+	wr_file("sys/class/hwmon/hwmon0/temp1_input", "bad\n");
+	snprintf(path, sizeof(path), "%s/sys/class/hwmon/hwmon0/temp4_input", g_tmpdir);
+	assert(!unlink(path));
+	request_status(cfg.sock_path, buf);
+	assert(!strstr(buf, "\"value\":77777") && !strstr(buf, "hwmon0:temp4"));
+	assert(strstr(buf, "\"value\":null,\"limit_min\":null,\"limit_max\":75000,"
+			   "\"limit_crit\":105000,\"limit_lcrit\":null,\"status\":\"error\""));
+
+	fd = connect_server(cfg.sock_path);
+	memset(buf, ' ', TEMPD_REQ_CAP);
+	memcpy(buf, status, strlen(status));
+	assert(write(fd, buf, TEMPD_REQ_CAP) == TEMPD_REQ_CAP);
+	read_reply(fd, buf);
+	assert(!strcmp(buf, refusal));
+
+	assert(!kill(pid, SIGTERM));
+	assert(waitpid(pid, &result, 0) == pid && WIFEXITED(result) && !WEXITSTATUS(result));
+	assert(access(cfg.sock_path, F_OK) < 0 && errno == ENOENT);
+}
+
+static int cleanup(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+	(void)st;
+	(void)type;
+	(void)ftw;
+	return remove(path);
 }
 
 int main(void)
 {
-	char tmpl[] = "/tmp/tempd_test_XXXXXX";
-	char *d = mkdtemp(tmpl);
-
-	assert(d != NULL);
-	snprintf(g_tmpdir, sizeof(g_tmpdir), "%s", d);
+	strcpy(g_tmpdir, "/tmp/tempd_test_XXXXXX");
+	assert(mkdtemp(g_tmpdir));
 	build_mock_tree();
-	test_discovery_and_sampling();
-	test_wraparound_cpu();
-	test_ring_corrupt_and_fuzz();
-	test_ipc_fuzz_100k();
-	test_live_socket_ipc();
+	test_discovery();
+	test_status();
+	test_invalid_requests();
 	test_caps();
-	cleanup_dir(g_tmpdir);
-	puts("test_tempd: ALL PASS (discovery, dedup, uninit-DDM, raw-RF, PON, wraparound, corrupt-ring, 100k ring fuzz, 105k IPC fuzz, live-sock, caps)");
+	test_live_daemon();
+	assert(nftw(g_tmpdir, cleanup, 16, FTW_DEPTH | FTW_PHYS) == 0);
+	puts("test_tempd: PASS (live discovery, JSON, 105k IPC fuzz, AF_UNIX, no retention or writable opens)");
 	return 0;
 }

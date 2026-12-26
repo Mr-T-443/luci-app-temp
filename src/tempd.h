@@ -9,26 +9,14 @@
 #include <sys/types.h>
 
 #define TEMPD_SCHEMA_VER         1U
-#define TEMPD_RING_MAGIC         0x544D5044U /* "TMPD" */
-#define TEMPD_RING_VERSION       1U
-#define TEMPD_SAMPLE_MISS        INT32_MIN
-
 #define TEMPD_MAX_SENSORS        64U
-#define TEMPD_MAX_SAMPLES        4096U
-#define TEMPD_DEF_SAMPLES        720U
-#define TEMPD_MIN_INTERVAL_S     1U
-#define TEMPD_DEF_INTERVAL_S     5U
-#define TEMPD_MAX_INTERVAL_S     3600U
 #define TEMPD_MAX_NET            32U
 #define TEMPD_MAX_CLIENTS        8U
-#define TEMPD_MAX_CHIPS          32U
 #define TEMPD_MAX_TRIPS          16U
 
 #define TEMPD_REQ_CAP            2048U
 #define TEMPD_RESP_CAP           262144U
-#define TEMPD_EXPORT_CAP         1048576U
 #define TEMPD_CLIENT_TIMEOUT_MS  3000U
-#define TEMPD_POLL_SLICE_MS      1000
 #define TEMPD_LISTEN_BACKLOG     8
 #define TEMPD_SOCK_MODE          0660U
 #define TEMPD_MS_PER_SEC         1000ULL
@@ -45,10 +33,6 @@
 #define TEMPD_DEF_SYS_ROOT       "/sys"
 #define TEMPD_DEF_PROC_ROOT      "/proc"
 #define TEMPD_DEF_DBG_ROOT       "/sys/kernel/debug"
-
-#define TEMPD_CRC32_INIT         0xFFFFFFFFU
-#define TEMPD_CRC32_POLY         0xEDB88320U
-#define TEMPD_CRC32_BITS         8U
 
 enum sensor_group {
 	GRP_HWMON = 0,
@@ -86,43 +70,13 @@ enum sensor_status {
 	STAT_UNSUPPORTED
 };
 
-enum dbg_parse_mode {
-	DBG_PARSE_NONE = 0,
-	DBG_PARSE_THERM,
-	DBG_PARSE_PON_THERM
-};
-
 struct tempd_cfg {
 	char sock_path[TEMPD_SOCK_PATH_MAX];
 	char sys_root[TEMPD_PATH_MAX];
 	char proc_root[TEMPD_PATH_MAX];
 	char dbg_root[TEMPD_PATH_MAX];
-	uint32_t interval_sec;
-	uint32_t history_samples;
 	bool oneshot;
 	bool verbose;
-};
-
-struct __attribute__((packed)) ring_hdr {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t capacity;
-	uint32_t head;
-	uint32_t count;
-	uint32_t valid_count;
-	uint32_t last_mono_s;
-	uint32_t last_wall_s;
-	int64_t sum;
-	int32_t min_val;
-	int32_t max_val;
-	uint32_t crc32;
-};
-
-struct sensor_ring {
-	struct ring_hdr *hdr;
-	int32_t *samples;
-	size_t alloc_bytes;
-	bool corrupt;
 };
 
 struct opt_i32 {
@@ -135,13 +89,11 @@ struct sensor_meta {
 	char chip[TEMPD_STR_MED];
 	char label[TEMPD_STR_MED];
 	char source[TEMPD_PATH_MAX];
-	char dbg_key[TEMPD_STR_SHORT];
 	char dir_path[TEMPD_PATH_MAX];
 	char prefix[TEMPD_STR_SHORT];
 	enum sensor_group group;
 	enum sensor_kind kind;
 	enum sensor_unit unit;
-	enum dbg_parse_mode dbg_mode;
 	bool calibrated;
 	bool raw;
 	bool read_ok;
@@ -199,9 +151,6 @@ struct sys_metrics {
 	uint64_t uptime_s;
 	double load[3];
 	double cpu_pct;
-	bool cpu_have_prev;
-	uint64_t prev_cpu_total;
-	uint64_t prev_cpu_idle;
 	uint64_t mem_total_kb;
 	uint64_t mem_avail_kb;
 	uint64_t mem_free_kb;
@@ -223,71 +172,50 @@ struct ipc_client {
 struct tempd_state {
 	struct tempd_cfg cfg;
 	int sock_fd;
+	struct ipc_client clients[TEMPD_MAX_CLIENTS];
+};
+
+/* One status request owns this object until its JSON is formatted. */
+struct tempd_snapshot {
+	const struct tempd_cfg *cfg;
 	uint32_t sensor_count;
 	struct sensor_meta sensors[TEMPD_MAX_SENSORS];
-	struct sensor_ring rings[TEMPD_MAX_SENSORS];
-	uint32_t *wall_ts;
-	uint32_t *mono_ts;
-	uint32_t ts_cap;
-	uint32_t ts_head;
-	uint32_t ts_count;
-	uint32_t last_wall_s;
-	uint32_t last_mono_s;
 	uint32_t net_count;
 	struct net_stat net[TEMPD_MAX_NET];
 	struct sys_metrics sys;
 	struct pon_extra pon;
-	struct ipc_client clients[TEMPD_MAX_CLIENTS];
 };
-
-struct jbuf {
-	char *buf;
-	size_t cap;
-	size_t len;
-	bool truncated;
-};
-
-/* ring.c */
-uint64_t tempd_mono_ms(void);
-uint32_t tempd_wall_s(void);
-uint32_t tempd_crc32_update(uint32_t crc, const uint8_t *data, size_t len);
-uint32_t tempd_crc32_fin(uint32_t crc);
-size_t ring_bytes_for_cap(uint32_t cap);
-bool ring_init(struct sensor_ring *r, uint32_t cap);
-void ring_free(struct sensor_ring *r);
-void ring_reset(struct sensor_ring *r);
-bool ring_validate(const struct sensor_ring *r);
-void ring_push(struct sensor_ring *r, int32_t val, uint32_t mono_s, uint32_t wall_s);
-int32_t ring_get_oldest(const struct sensor_ring *r, uint32_t idx);
-bool ring_stats(const struct sensor_ring *r, int32_t *min_out, int32_t *max_out,
-		int32_t *avg_out, uint32_t *valid_out);
-bool ring_state_alloc_ts(struct tempd_state *s, uint32_t cap);
-void ring_state_free_all(struct tempd_state *s);
-void ring_state_reset_all(struct tempd_state *s);
-void ring_push_tick_ts(struct tempd_state *s, uint32_t mono_s, uint32_t wall_s);
-uint32_t ring_get_tick_wall(const struct tempd_state *s, uint32_t count,
-			    uint32_t idx, uint32_t interval_sec);
-size_t ring_total_ram_bytes(const struct tempd_state *s);
-double cpu_calc_pct(uint64_t prev_total, uint64_t prev_idle,
-		    uint64_t cur_total, uint64_t cur_idle);
 
 /* discover.c */
-ssize_t read_file_nofollow(const char *path, char *buf, size_t cap);
-void discover_all(struct tempd_state *s);
-void sample_all(struct tempd_state *s, uint32_t mono_s, uint32_t wall_s);
+void read_snapshot(struct tempd_snapshot *s, const struct tempd_cfg *cfg);
 
-/* ipc.c */
-const char *kind_to_str(enum sensor_kind k);
-const char *unit_to_str(enum sensor_unit u);
-const char *status_to_str(enum sensor_status st);
-const char *group_to_str(enum sensor_group g);
+/* ipc.c
+ * AF_UNIX SOCK_STREAM, one LF-terminated JSON line each way, then close.
+ * Request: {"cmd":"status"} only (literal strings, optional space/tab/CR
+ * between tokens or around the object, at most TEMPD_REQ_CAP bytes with LF).
+ * Only the first line is processed. Incomplete lines time out without a reply.
+ * Success: {schema:1,ts,uptime_s,load:[1m,5m,15m],cpu_pct,mem,sensors,net,extra}
+ * ts is Unix seconds. cpu_pct uses two /proc/stat reads within this request
+ * 50 ms apart and is null without a valid delta. mem contains total_kb,
+ * avail_kb,free_kb,cached_kb,buffers_kb. Unavailable system counters are zero.
+ * sensors[]: id,group,chip,label,kind,unit,calibrated,raw,value,limit_min,
+ * limit_max,limit_crit,limit_lcrit,status,source. Missing readings/limits
+ * are null. net[]: iface,rx_bytes,tx_bytes,rx_pkts,tx_pkts,rx_err,tx_err,
+ * rx_drop,tx_drop,carrier. extra contains nullable pon_safety and pon.
+ * pon contains tx_safety (same as pon_safety),fec_corr,fec_uncorr,crc8,pbo_cnt.
+ * Safety fields: tripped,reason,trips,max_temp_c,max_bias_ma,pulse_timeout_ms,
+ * temp_ok,temp_mc,bias_ok,bias_ma.
+ * All other requests (including legacy history, export and reset_stats),
+ * malformed input and oversized lines: {"ok":false,"error":"unsupported request"}
+ * Internal errors use the same envelope with "out of memory" or "response overflow".
+ */
 bool ipc_init(struct tempd_state *s);
 void ipc_close(struct tempd_state *s);
 void ipc_accept_client(struct tempd_state *s, uint64_t now_ms);
 void ipc_client_read(struct tempd_state *s, int idx, uint64_t now_ms);
 void ipc_client_write(struct tempd_state *s, int idx);
 void ipc_expire_clients(struct tempd_state *s, uint64_t now_ms);
-size_t ipc_dispatch_request(struct tempd_state *s, const char *req, size_t req_len,
+size_t ipc_dispatch_request(const struct tempd_cfg *cfg, const char *req, size_t req_len,
 			    char *out, size_t out_cap);
 
 #endif

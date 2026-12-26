@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-temp
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -10,7 +10,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/tempd
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=RAM-only thermal, hwmon, debugfs and system telemetry daemon
+  TITLE:=On-demand thermal, hwmon, debugfs and system telemetry daemon
   DEPENDS:=
 endef
 
@@ -37,7 +37,6 @@ define Build/Compile
 		-ffunction-sections -fdata-sections \
 		$(PKG_BUILD_DIR)/main.c \
 		$(PKG_BUILD_DIR)/discover.c \
-		$(PKG_BUILD_DIR)/ring.c \
 		$(PKG_BUILD_DIR)/ipc.c \
 		$(TARGET_LDFLAGS) -flto=auto -Wl,--gc-sections \
 		-o $(PKG_BUILD_DIR)/tempd
