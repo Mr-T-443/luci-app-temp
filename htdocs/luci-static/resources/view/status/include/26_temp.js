@@ -79,8 +79,6 @@ function makeRow(s) {
 	return E('tr', { class: 'tr' }, [
 		E('td', { class: 'td left' }, prop(s, 'label', prop(s, 'id', 'Sensor'))),
 		E('td', { class: 'td left' }, fmtVal(s.value, spec)),
-		E('td', { class: 'td left' }, fmtVal(s.min, spec)),
-		E('td', { class: 'td left' }, fmtVal(s.max, spec)),
 		E('td', { class: 'td left' }, E('span', { class: 'label ' + badgeClass(st) }, badgeLabel(st, s)))
 	]);
 }
@@ -101,8 +99,6 @@ return baseclass.extend({
 		var hdr = E('tr', { class: 'tr table-titles' }, [
 			E('th', { class: 'th left' }, 'Sensor'),
 			E('th', { class: 'th left' }, 'Live'),
-			E('th', { class: 'th left' }, 'Min'),
-			E('th', { class: 'th left' }, 'Max'),
 			E('th', { class: 'th left' }, 'Status')
 		]);
 		return E('table', { class: 'table' }, [hdr].concat(temps.map(makeRow)));

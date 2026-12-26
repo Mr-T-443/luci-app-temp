@@ -23,9 +23,8 @@ def check_acl() -> None:
     assert "luci-app-temp" in data, "ACL missing luci-app-temp root key"
     ent = data["luci-app-temp"]
     rd_ubus = ent["read"]["ubus"]["luci.temp"]
-    wr_ubus = ent["write"]["ubus"]["luci.temp"]
-    assert set(rd_ubus) == {"status", "history", "export"}, f"bad read ubus: {rd_ubus}"
-    assert set(wr_ubus) == {"reset_stats"}, f"bad write ubus: {wr_ubus}"
+    assert set(rd_ubus) == {"status"}, f"bad read ubus: {rd_ubus}"
+    assert "ubus" not in ent.get("write", {}), f"unexpected write ubus: {ent.get('write', {})}"
     assert ent["read"]["uci"] == ["temp"] and ent["write"]["uci"] == ["temp"]
     for perm in ("read", "write"):
         files = ent.get(perm, {}).get("file", {})
@@ -117,10 +116,11 @@ def check_ucode_static() -> None:
     stripped = strip_comments_and_strings(src)
     for op, cl in (("{", "}"), ("(", ")"), ("[", "]")):
         assert stripped.count(op) == stripped.count(cl), f"unbalanced {op}{cl} in luci.temp"
-    for method in ("status:", "history:", "export:", "reset_stats:"):
-        assert method in src, f"missing ubus method {method}"
+    assert "status:" in src, "missing ubus method status"
+    for removed in ("history:", "export:", "reset_stats:", "ram_bytes", "export_to_csv", "ALLOWED_FMTS"):
+        assert removed not in src, f"removed history/export symbol still present: {removed}"
     assert "return { 'luci.temp': methods };" in src
-    assert "ALLOWED_CMDS" in src and "ALLOWED_FMTS" in src and "valid_sensor_id" in src
+    assert "ALLOWED_CMDS" in src
     assert "ipc_call" in src and "tempd_unavailable" in src
     assert "/var/run/tempd.sock" in src
     assert "/sys/class/hwmon" in src and "/sys/class/thermal" in src
@@ -138,10 +138,8 @@ def check_ucode_static() -> None:
 
 def check_mock_ipc_protocol() -> None:
     responses = {
-        '{"cmd":"status"}': json.dumps({"schema": 1, "ram_bytes": 1024, "sensors": []}),
-        '{"cmd":"history","id":"soc_temp","limit":10}': json.dumps({"schema": 1, "id": "soc_temp", "points": [[1700000000, 50000]]}),
-        '{"cmd":"export","fmt":"json"}': json.dumps({"schema": 1, "sensors": [], "history": {}}),
-        '{"cmd":"reset_stats"}': json.dumps({"schema": 1, "ok": True, "reset": True}),
+        '{"cmd":"status"}': json.dumps({"schema": 1, "ts": 1700000000, "sensors": []}),
+        '{"cmd":"history","id":"soc_temp","limit":10}': json.dumps({"ok": False, "error": "unsupported request"}),
     }
     with tempfile.TemporaryDirectory() as td:
         sock_path = os.path.join(td, "tempd.sock")
